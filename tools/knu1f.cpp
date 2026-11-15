@@ -256,6 +256,13 @@ static const bool edgeFilter = getenv("U1F_NOEDGE") == nullptr;
 static const int poolStat = getenv("U1F_POOLSTAT") ? atoi(getenv("U1F_POOLSTAT")) : 0;
 // Diagnostic, env U1F_BUILDONLY: print each job's matrix build time and skip its search.
 static const bool buildOnly = getenv("U1F_BUILDONLY") != nullptr;
+// Diagnostic, env U1F_CANONSTAT (with U1F_CANON): per job, the candidates of every row that pass the
+// starter-minimality test against (R1, R2, starter); skip the search.
+static const bool canonStat = getenv("U1F_CANONSTAT") != nullptr;
+// env U1F_CANONFILTER (with U1F_CANON): the same starter-minimality rule used before the search: a
+// job whose (R1, R2, starter) has an image with an earlier starter is skipped, and a candidate X
+// whose (R1, R2, starter, X) has one is left out of the job's lists.
+static const bool canonFilter = getenv("U1F_CANONFILTER") != nullptr;
 // Subset search, env U1F_CYCLE4FIRST: keep only the candidates m with vertex 0 on a 4-cycle of
 // R1 u m (types with a 4-cycle). Not a complete search: a factorization's rows need not all have
 // that property. Orbits then use only the pair symmetries fixing vertex 0 and R1, and the output
@@ -266,7 +273,9 @@ static const bool cycle4First = getenv("U1F_CYCLE4FIRST") != nullptr;
 // only those with 0 NOT on one. The patterns are disjoint, and every factorization (R1, R2 the
 // standard pair, 0 on their 4-cycle) lies in exactly one. Orbits use the symmetries fixing 0, R1,
 // R2 and the list. Without U1F_C4LIST every row is c4 (the old U1F_CYCLE4FIRST subset).
-static const uint32_t c4Rows = ~0u;             // every row is filtered
+// Env U1F_C4ONLY="w1 w2 ..." (with U1F_CYCLE4FIRST) instead: only the listed rows keep only c4
+// candidates; every other row keeps all its candidates (a subset search: a find is real).
+static uint32_t c4Rows = ~0u;                   // bit w: the row with partner w is filtered
 static uint32_t c4Not = 0;                      // bit w: the row with partner w is "not c4"
 // Fixed-rows existence test, env U1F_FIXEDROWS with rows < N-1 (not max): only the rows-2 partner
 // rows with the fewest candidates are kept, so each job's matrix holds only their candidates. Every
@@ -348,7 +357,11 @@ static int starterPartner = -1;                 // the starter row: 0 paired wit
 static std::unordered_map<Match, int, MatchHash, MatchEq> starterClass;   // starter-row candidate -> job number
 struct CanonMap { std::array<int8_t, 32> h; int i0, iS; };   // h with i0 = h^-1(0), iS = h^-1(s0)
 static std::vector<CanonMap> canonH;            // pair symmetries with distinct (i0, iS)
-static std::atomic<uint64_t> canonCuts{0};
+static std::atomic<uint64_t> canonCuts{0}, canonSkips{0}, canonDrops{0};
+// "Earlier starter" of the canon rule = smaller canonRank[job]. Default: the job number. Env
+// U1F_CANONC4LAST: the starters with 0 on a 4-cycle with R1 (c4) rank after all the others, so
+// that the c4 jobs are the ones cut (the images of their partials are mostly not-c4 starters).
+static std::vector<int> canonRank;
 struct ClassStore { std::vector<ClassRecord> classes; std::set<Hash> seen; std::mutex lock; };
 static ClassStore results, deep;
 static bool trackDeep = false;
@@ -659,22 +672,27 @@ class Worker {
 
     // U1F_CANON: false when adding X gives a partial whose image under some pair (X, Y) -> (R1, R2)
     // has its starter-row member in an earlier starter class than curJob.
-    bool canonOK(const Match& X) {
+    // jobLevel (U1F_CANONSTAT): X is the starter itself, the partial is (R1, R2, X); the pair
+    // (R2, R1) is tried too.
+    bool canonOK(const Match& X, bool jobLevel = false) {
         const Match* rows[34];
         int k = 0;
         rows[k++] = &R1;
         rows[k++] = &R2;
-        rows[k++] = root;
-        for (const Match* m : chosen) rows[k++] = m;
+        if (!jobLevel) {
+            rows[k++] = root;
+            for (const Match* m : chosen) rows[k++] = m;
+        }
         rows[k++] = &X;
         int8_t rowOf[32][32];
         memset(rowOf, -1, sizeof rowOf);
         for (int r = 0; r < k; r++)
             for (int v = 0; v < N; v++) rowOf[v][(*rows[r])[v]] = (int8_t)r;
-        for (int y = 0; y < k - 1; y++)
+        for (int y = 0; y < (jobLevel ? k : k - 1); y++)
             for (int ord = 0; ord < 2; ord++) {
-                const Match& A = ord ? *rows[y] : X;
-                const Match& B = ord ? X : *rows[y];
+                if (y == k - 1 && ord) break;
+                const Match& A = y == k - 1 ? R2 : ord ? *rows[y] : X;
+                const Match& B = y == k - 1 ? R1 : ord ? X : *rows[y];
                 int8_t sigma[32], sinv[32];
                 toStandardFast(A, B, sigma);
                 for (int v = 0; v < N; v++) sinv[sigma[v]] = (int8_t)v;
@@ -685,7 +703,7 @@ class Worker {
                     const Match& Z = *rows[z];
                     for (int v = 0; v < N; v++) img[c.h[sigma[v]]] = c.h[sigma[Z[v]]];
                     const auto it = starterClass.find(img);
-                    if (it != starterClass.end() && it->second < curJob) return false;
+                    if (it != starterClass.end() && canonRank[it->second] < canonRank[curJob]) return false;
                 }
             }
         return true;
@@ -863,6 +881,14 @@ class Worker {
         root = job.root;
         chosen.clear();
         const int need = rowsWanted - 3;
+        if (canonStat && getenv("U1F_CANONSTATSTEP") && curJob % std::max(1, atoi(getenv("U1F_CANONSTATSTEP"))))
+            return;                             // diagnostic on every STEP-th job only
+        if (canonStat && canonDepth && atoi(getenv("U1F_CANONSTAT")) == 2) {   // job-level test only
+            printf("CANONJOB %d %s %s\n", curJob, (*root)[1] == 3 ? "c4" : "not-c4",
+                canonOK(*root, true) ? "minimal" : "redundant");
+            return;
+        }
+        if (canonFilter && canonDepth && !canonOK(*root, true)) { canonSkips++; return; }
         if (trackDeep) noteDeep(root, chosen, nullptr);
         if (need == 0) {
             if (collecting) addPartial({ &R1, &R2, root });
@@ -880,7 +906,9 @@ class Worker {
             std::vector<const Match*> keep;
             for (size_t i = 0; i < parts[p].size(); i++) {
                 if (orbitJobs && orbitOf[p][i] < job.orbit) continue;
-                if (compat(*root, parts[p][i])) keep.push_back(&parts[p][i]);
+                if (!compat(*root, parts[p][i])) continue;
+                if (canonFilter && canonDepth && !canonOK(parts[p][i])) { canonDrops++; continue; }
+                keep.push_back(&parts[p][i]);
             }
             if (keep.empty()) continue;
             nonEmpty++;
@@ -890,6 +918,20 @@ class Worker {
             local.push_back(std::move(keep));
         }
         if (nonEmpty < need) return;
+        if (canonStat && canonDepth) {          // diagnostic: 4-row canon filter on every candidate
+            size_t all = 0, pass = 0;
+            printf("CANONSTAT job %d: starter %s\n", curJob,
+                canonOK(*root, true) ? "minimal at 3 rows" : "NOT minimal at 3 rows");
+            for (const auto& g : local) {
+                size_t ok = 0;
+                for (const Match* m : g) ok += canonOK(*m);
+                printf("  row 0-%d: %zu candidates, %zu pass the canon test\n", (int)(*g[0])[0], g.size(), ok);
+                all += g.size();
+                pass += ok;
+            }
+            printf("  total: %zu candidates, %zu pass (%.1f%%)\n", all, pass, 100.0 * pass / all);
+            return;
+        }
         if (smallRows && maxMode && (int)local.size() > need) {
             std::vector<size_t> ord(local.size());
             std::iota(ord.begin(), ord.end(), 0);
@@ -1048,8 +1090,9 @@ class Worker {
 public:
     // U1F_TEAM, step 1 (one worker): build job i's matrix into `out`, filled on buildThreads
     // threads. False when the job has too few rows (nothing to search).
-    bool buildShared(const Job& job, Ctx& out, int& nonEmpty, int& need, double& sec) {
+    bool buildShared(const Job& job, Ctx& out, int& nonEmpty, int& need, double& sec, int jobNo) {
         status = &threadStatus[0];
+        curJob = jobNo;
         root = job.root;
         chosen.clear();
         buildOut = &out;
@@ -1265,7 +1308,7 @@ static void runTeam(int threads) {
         bool built = false;
         std::atomic<bool> buildDone{false};
         std::thread builder([&] {
-            built = team[0]->buildShared(jobs[i], shared, nonEmpty, need, build);
+            built = team[0]->buildShared(jobs[i], shared, nonEmpty, need, build, (int)(i + jobBase));
             buildDone = true;
         });
         while (!buildDone.load()) {             // progress lines also while the matrix is built
@@ -1719,6 +1762,20 @@ static int run(int argc, char** argv) {
         for (int w = 1; w < N; w++) if ((set >> w) & 1) s += (s.empty() ? "" : "-") + std::to_string(w);
         return s;
     };
+    if (const char* s = getenv("U1F_C4ONLY")) {
+        if (!cycle4First || getenv("U1F_C4LIST")) { printf("U1F_C4ONLY needs U1F_CYCLE4FIRST, not U1F_C4LIST\n"); return 2; }
+        if (!partnerSet("U1F_C4ONLY", s, c4Rows)) return 2;
+        tag += "_c4only" + setName(c4Rows);
+        // U1F_C4NOTROWS="w ...": these rows keep only NOT-c4 candidates (the rest stay unrestricted).
+        if (const char* t = getenv("U1F_C4NOTROWS")) {
+            uint32_t notRows;
+            if (!partnerSet("U1F_C4NOTROWS", t, notRows)) return 2;
+            if (notRows & c4Rows) { printf("U1F_C4NOTROWS overlaps U1F_C4ONLY\n"); return 2; }
+            c4Rows |= notRows;
+            c4Not = notRows;
+            tag += "_not" + setName(notRows);
+        }
+    }
     if (const char* s = getenv("U1F_C4LIST")) {
         // The listed rows are c4 (0 on a 4-cycle with R1), every other row is "not c4".
         if (!cycle4First) { printf("U1F_C4LIST needs U1F_CYCLE4FIRST\n"); return 2; }
@@ -1729,15 +1786,22 @@ static int run(int argc, char** argv) {
         c4Not = all & ~list;
         if (c4Not) tag += "_not" + setName(c4Not);
     }
+    // With U1F_FIXEDSTART the starters are those of the full search (full candidate lists, all pair
+    // symmetries); the c4 filter is applied afterwards, to the other rows and to the starters' rows.
+    const bool deferC4 = cycle4First && fixedStart;
+    // 0 -m-> p -R1-> q -m-> R1(0) -R1-> 0 closes a 4-cycle exactly when m[q] = R1[0].
+    const auto c4Drop = [](const Match& m) {
+        return ((c4Rows >> m[0]) & 1) && (m[R1[m[0]]] == R1[0]) == (((c4Not >> m[0]) & 1) != 0);
+    };
     if (cycle4First) {
         if (cycles[0] != 4) { printf("U1F_CYCLE4FIRST needs a 4-cycle in the type\n"); return 2; }
-        // 0 -m-> p -R1-> q -m-> R1(0) -R1-> 0 closes a 4-cycle exactly when m[q] = R1[0].
-        for (auto& p : parts)
-            p.erase(std::remove_if(p.begin(), p.end(),
-                [](const Match& m) {
-                    return ((c4Rows >> m[0]) & 1) && (m[R1[m[0]]] == R1[0]) == (((c4Not >> m[0]) & 1) != 0);
-                }), p.end());
-        if (c4Rows != ~0u || c4Not) {
+        if (!deferC4)
+            for (auto& p : parts) p.erase(std::remove_if(p.begin(), p.end(), c4Drop), p.end());
+        if (c4Rows != ~0u)
+            printf("U1F_C4ONLY: SUBSET search, rows with partner of 0 in { %s } keep only candidates with 0 on a"
+                " 4-cycle with row 1, rows { %s } only those with 0 not on one, the other rows all candidates\n",
+                setName(c4Rows & ~c4Not).c_str(), setName(c4Not).c_str());
+        else if (c4Not) {
             printf("U1F_C4LIST pattern: rows with partner of 0 in { %s } have 0 NOT on a 4-cycle with row 1,"
                 " all other rows have it on one\n", setName(c4Not).c_str());
         } else
@@ -1819,7 +1883,7 @@ static int run(int argc, char** argv) {
             return x;
         };
         auto orbitGens = pairSymmetries(cycles);
-        if (cycle4First) {
+        if (cycle4First && !deferC4) {
             // The subset is kept only by the symmetries fixing R1, R2 and vertex 0: list the
             // group fixing R1 and R2 (all generators but the exchange) and keep those elements.
             auto g0 = orbitGens;
@@ -1879,12 +1943,21 @@ static int run(int argc, char** argv) {
             }
         }
         else {
+            std::vector<int> markC4(candidates, -1);
+            const bool rowStats = getenv("U1F_ROWSTATS") != nullptr;
             for (int p = 0; p < (int)parts.size(); p++) {
-                size_t n = 0;
+                size_t n = 0, nc4 = 0, mc4 = 0;
                 for (const Match& m : parts[p]) {
                     const int o = find(index[m]);
                     if (mark[o] != p) { mark[o] = p; n++; }
+                    if (m[R1[m[0]]] == R1[0]) {
+                        mc4++;
+                        if (markC4[o] != p) { markC4[o] = p; nc4++; }
+                    }
                 }
+                if (rowStats && !parts[p].empty())
+                    printf("row 0-%d: %zu candidates in %zu classes; c4: %zu candidates in %zu classes\n",
+                        parts[p][0][0], parts[p].size(), n, mc4, nc4);
                 if (n < bestCount) { bestCount = n; bestPart = p; }
             }
             std::swap(parts[0], parts[bestPart]);
@@ -1918,6 +1991,31 @@ static int run(int argc, char** argv) {
                 else canonDepth = a;
                 starterPartner = parts[0].empty() ? -1 : parts[0][0][0];
                 for (const Match& m : parts[0]) starterClass[m] = jobOf[find(index[m])];
+                canonRank.resize(jobs.size());
+                const bool c4Last = getenv("U1F_CANONC4LAST") != nullptr;
+                int rank = 0;
+                for (int pass = 0; pass < 2; pass++)
+                    for (size_t j = 0; j < jobs.size(); j++) {
+                        const Match& m = *jobs[j].root;
+                        const bool isC4 = c4Last && m[R1[m[0]]] == R1[0];
+                        if (isC4 == (pass == 1)) canonRank[j] = rank++;
+                    }
+                if (c4Last) printf("U1F_CANONC4LAST: c4 starters rank after the others in the canon rule\n");
+            }
+            if (deferC4) {
+                // The full search's starters; now the c4 filter. Starters whose own row fails it are
+                // dropped (numbering: the full list); the other rows are filtered (roots stay valid:
+                // parts[0] is not changed).
+                std::vector<Job> kept;
+                size_t full = jobs.size();
+                for (size_t j = 0; j < jobs.size(); j++) if (!c4Drop(*jobs[j].root)) kept.push_back(jobs[j]);
+                for (size_t p = 1; p < parts.size(); p++)
+                    parts[p].erase(std::remove_if(parts[p].begin(), parts[p].end(), c4Drop), parts[p].end());
+                jobs = std::move(kept);
+                candidates = 0;
+                for (const auto& p : parts) candidates += p.size();
+                printf("c4 filter after the full search's %zu starters: %zu starters kept (their row: %s)\n",
+                    full, jobs.size(), (c4Rows >> parts[0][0][0]) & 1 ? "filtered" : "unrestricted");
             }
         }
         printf("%zu orbits of candidates under the fixed pair's symmetries\n", orbits);
@@ -1947,6 +2045,7 @@ static int run(int argc, char** argv) {
             }
             printf("U1F_CANON: starter-minimality prune on partials of %d..%d rows, %zu of %zu pair symmetries"
                 " (starter row: 0 paired with %d)\n", canonMin, canonDepth, canonH.size(), pairGroup.size(), starterPartner);
+            if (canonFilter) printf("U1F_CANONFILTER: redundant starters skipped, candidates filtered at 4 rows\n");
         }
     }
     else {
@@ -1989,6 +2088,9 @@ static int run(int argc, char** argv) {
             runTeam(threads);
         } else
             runPass(threads);
+        if (canonFilter && canonDepth)
+            printf("U1F_CANONFILTER: %llu starters skipped, %llu candidates left out\n",
+                (unsigned long long)canonSkips.load(), (unsigned long long)canonDrops.load());
         if (smallKeep) {
             if (smallPart) fclose(smallPart);
             if (smallDone) fclose(smallDone);
