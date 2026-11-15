@@ -50,6 +50,7 @@
 #include <string>
 #include <cstring>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -226,6 +227,9 @@ static int rowsWanted;
 // the most rows any branch of the current job has held so far.
 struct ThreadStatus {
     std::atomic<int> phase{0}, job{0}, x{0}, n{0}, deep{0};
+    // Branch y of m of the second chosen row inside first-row branch x (set once per x, at xOf),
+    // and the matrix build time in ms: the thread line estimates the job's total from them.
+    std::atomic<int> y{0}, m{0}, xOf{-1}, buildMs{0};
     // The running job's branch counts per number of rows, published every 4096 nodes, so the
     // progress line can show live counts; zeroed when the job's counts move to depthNodes.
     std::array<std::atomic<uint64_t>, 33> depth{};
@@ -257,6 +261,13 @@ static const bool buildOnly = getenv("U1F_BUILDONLY") != nullptr;
 // that property. Orbits then use only the pair symmetries fixing vertex 0 and R1, and the output
 // files are tagged "_c4first".
 static const bool cycle4First = getenv("U1F_CYCLE4FIRST") != nullptr;
+// Pattern, env U1F_C4LIST="w1 w2 ..." (with U1F_CYCLE4FIRST): the rows whose vertex 0 has partner
+// w1, w2, ... keep only the candidates with 0 on a 4-cycle with R1 ("c4"); every other row keeps
+// only those with 0 NOT on one. The patterns are disjoint, and every factorization (R1, R2 the
+// standard pair, 0 on their 4-cycle) lies in exactly one. Orbits use the symmetries fixing 0, R1,
+// R2 and the list. Without U1F_C4LIST every row is c4 (the old U1F_CYCLE4FIRST subset).
+static const uint32_t c4Rows = ~0u;             // every row is filtered
+static uint32_t c4Not = 0;                      // bit w: the row with partner w is "not c4"
 // Fixed-rows existence test, env U1F_FIXEDROWS with rows < N-1 (not max): only the rows-2 partner
 // rows with the fewest candidates are kept, so each job's matrix holds only their candidates. Every
 // full factorization has a row for every partner of vertex 0, so 0 found proves that none exists;
@@ -274,6 +285,17 @@ static const bool smallRows = getenv("U1F_SMALLROWS") != nullptr;
 // second pass that extends them to N-1 rows).
 static const bool smallKeep = smallRows && getenv("U1F_SMALLKEEP") != nullptr;
 static std::atomic<size_t> jobsHit{0};
+// Fixed-row starters, env U1F_FIXEDSTART (max shard): the roots are one per orbit of the row that
+// meets the fewest orbits (as in the full 19-row search), and a job keeps every other row's
+// candidates (no skipping of earlier orbits). Every factorization has a row there, so the jobs
+// together cover everything, as the orbit jobs do; there are fewer of them, each larger.
+static const bool fixedStart = getenv("U1F_FIXEDSTART") != nullptr;
+// One job at a time on all threads, env U1F_TEAM (max shard with SMALLKEEP): the job's matrix is
+// built once (fill split over the threads) and shared; the threads take the branches of the first
+// chosen row from a common counter. Memory: one matrix, not one per thread.
+static const bool teamMode = getenv("U1F_TEAM") != nullptr;
+static int buildThreads = 1;                    // threads filling a job's matrix (U1F_TEAM: all)
+static std::atomic<int> teamNext{0};            // U1F_TEAM: next first-row branch to take
 // Aligned AVX2 AND over the whole local matrix (W padded to 4 words). Measured no faster on 4.14,
 // 12 rows, jobs 500-516 (233/249 s against 231/237 s): the matrix is in cache. Off; /D U1F_ALIGNED_AND=1 to try.
 #ifndef U1F_ALIGNED_AND
@@ -303,6 +325,30 @@ static std::string depthLine(bool live = false) {
 struct ClassRecord { std::vector<Match> rows; uint64_t aut; };
 using Hash = std::pair<uint64_t, uint64_t>;
 static std::vector<std::array<int8_t, 32>> pairGroup;   // permutations fixing R1 and R2
+
+// Starter-minimality prune, env U1F_CANON=D (with U1F_FIXEDSTART, full candidate lists): when a row
+// X is added to a partial of at most D rows, every ordered pair (X, Y) of the partial is mapped to
+// (R1, R2); if the image of the partial has its row with the edge 0-s0 (the starter row, s0 = the
+// starters' partner of 0) in an earlier starter class than the current job, every completion is
+// also found in that earlier job, and the branch is cut. Only the pair symmetries giving distinct
+// preimages of 0 and s0 matter (the others give images in the same starter class).
+struct MatchHash {
+    size_t operator()(const Match& m) const {
+        uint64_t h = 14695981039346656037ULL;
+        for (int v = 0; v < N; v++) h = (h ^ (uint8_t)m[v]) * 1099511628211ULL;
+        return (size_t)h;
+    }
+};
+struct MatchEq {
+    bool operator()(const Match& a, const Match& b) const { return memcmp(a.data(), b.data(), N) == 0; }
+};
+static int canonDepth = 0;                      // 0 = off; check partials of canonMin..canonDepth rows
+static int canonMin = 4;                        // U1F_CANON="MIN MAX" or "MAX"
+static int starterPartner = -1;                 // the starter row: 0 paired with this vertex
+static std::unordered_map<Match, int, MatchHash, MatchEq> starterClass;   // starter-row candidate -> job number
+struct CanonMap { std::array<int8_t, 32> h; int i0, iS; };   // h with i0 = h^-1(0), iS = h^-1(s0)
+static std::vector<CanonMap> canonH;            // pair symmetries with distinct (i0, iS)
+static std::atomic<uint64_t> canonCuts{0};
 struct ClassStore { std::vector<ClassRecord> classes; std::set<Hash> seen; std::mutex lock; };
 static ClassStore results, deep;
 static bool trackDeep = false;
@@ -347,6 +393,38 @@ static std::array<int8_t, 32> toStandard(const Match& A, const Match& B) {
         v += (int)c.size();
     }
     return sigma;
+}
+
+// The same permutation as toStandard, without allocations (U1F_CANON calls it at every check).
+static inline void toStandardFast(const Match& A, const Match& B, int8_t* sigma) {
+    int8_t walk[32];
+    int start[16], len[16], nc = 0, w = 0;
+    uint32_t used = 0;
+    for (int s = 0; s < N; s++) {
+        if ((used >> s) & 1) continue;
+        start[nc] = w;
+        for (int x = s;;) {
+            walk[w++] = (int8_t)x;
+            walk[w++] = A[x];
+            used |= (1u << x) | (1u << A[x]);
+            x = B[A[x]];
+            if (x == s) break;
+        }
+        len[nc] = w - start[nc];
+        nc++;
+    }
+    int order[16];
+    for (int i = 0; i < nc; i++) {              // stable insertion sort by length
+        int j = i;
+        while (j > 0 && len[order[j - 1]] > len[i]) { order[j] = order[j - 1]; j--; }
+        order[j] = i;
+    }
+    int v = 0;
+    for (int i = 0; i < nc; i++) {
+        const int c = order[i];
+        for (int t = 0; t < len[c]; t++) sigma[walk[start[c] + t]] = (int8_t)(v + t);
+        v += len[c];
+    }
 }
 
 // Record a partial unless its class is already known. Every labelled copy of a class that contains
@@ -544,6 +622,8 @@ struct Ctx {
     Bits adj;                                   // W words per bit
     Bits alive;                                 // W words per level
     std::vector<std::array<Range, 32>> act;     // active rows per level
+    const uint64_t* shared = nullptr;           // U1F_TEAM: the job's matrix, read by every thread
+    const uint64_t* row(size_t v) const { return (shared ? shared : adj.data()) + v * (size_t)W; }
 };
 
 // In-place transpose of a 64 x 64 bit tile, bit c of word r = entry (r, c).
@@ -571,8 +651,45 @@ class Worker {
     const Match* root = nullptr;
     ThreadStatus* status = nullptr;             // progress of this thread's job, for printThreads
     uint64_t found = 0, nodes = 0;
+    uint64_t nMid = 0, nLocal = 0;              // compactions of this job, for the job line
+    double buildSec = 0;                        // this job's matrix build time
     std::array<uint64_t, 33> atDepth{};
     bool jobStop = false;                       // U1F_SMALLROWS: this job has a find, stop it
+    int curJob = 0;                             // global number of the running job (U1F_CANON)
+
+    // U1F_CANON: false when adding X gives a partial whose image under some pair (X, Y) -> (R1, R2)
+    // has its starter-row member in an earlier starter class than curJob.
+    bool canonOK(const Match& X) {
+        const Match* rows[34];
+        int k = 0;
+        rows[k++] = &R1;
+        rows[k++] = &R2;
+        rows[k++] = root;
+        for (const Match* m : chosen) rows[k++] = m;
+        rows[k++] = &X;
+        int8_t rowOf[32][32];
+        memset(rowOf, -1, sizeof rowOf);
+        for (int r = 0; r < k; r++)
+            for (int v = 0; v < N; v++) rowOf[v][(*rows[r])[v]] = (int8_t)r;
+        for (int y = 0; y < k - 1; y++)
+            for (int ord = 0; ord < 2; ord++) {
+                const Match& A = ord ? *rows[y] : X;
+                const Match& B = ord ? X : *rows[y];
+                int8_t sigma[32], sinv[32];
+                toStandardFast(A, B, sigma);
+                for (int v = 0; v < N; v++) sinv[sigma[v]] = (int8_t)v;
+                for (const CanonMap& c : canonH) {
+                    const int z = rowOf[sinv[c.i0]][sinv[c.iS]];
+                    if (z < 0) continue;
+                    Match img{};
+                    const Match& Z = *rows[z];
+                    for (int v = 0; v < N; v++) img[c.h[sigma[v]]] = c.h[sigma[Z[v]]];
+                    const auto it = starterClass.find(img);
+                    if (it != starterClass.end() && it->second < curJob) return false;
+                }
+            }
+        return true;
+    }
 
     void collectAll(Ctx& c, int L, int nAct) {
         std::vector<const Match*> rows = { &R1, &R2, root };
@@ -625,7 +742,7 @@ class Worker {
         }
         for (int i = 0; i < words * 64; i++) {
             if (global[i] < 0) continue;
-            const uint64_t* a = &top.adj[(size_t)global[i] * top.W];
+            const uint64_t* a = top.row(global[i]);
             uint64_t* dst = &local.adj[(size_t)i * words];
             for (int j = 0; j < nAct; j++) {
                 const Range& r = top.act[L][j];
@@ -648,8 +765,8 @@ class Worker {
             int live = 0;
             const int lim = &c == &top && midMax > localMax ? midMax : localMax;
             for (int j = 0; j < nAct && live <= lim; j++) live += c.act[L][j].count;
-            if (live <= localMax) { compact(c, local, L, nAct); dfs(local, 0, nAct, need); return; }
-            if (&c == &top && live <= lim) { compact(top, mid, L, nAct); dfs(mid, 0, nAct, need); return; }
+            if (live <= localMax) { nLocal++; compact(c, local, L, nAct); dfs(local, 0, nAct, need); return; }
+            if (&c == &top && live <= lim) { nMid++; compact(top, mid, L, nAct); dfs(mid, 0, nAct, need); return; }
         }
         nodes++;
         if (status && (nodes & 4095) == 0) {    // live counts for the progress line
@@ -669,18 +786,35 @@ class Worker {
         const Range branch = c.act[L][best];
         const bool firstRow = chosen.empty() && status && status->n.load() == 0;
         if (firstRow) { status->x = 0; status->n = branch.count; }
+        const bool secondRow = status && chosen.size() == 1 && status->xOf.load() != status->x.load();
+        if (secondRow) { status->y = 0; status->m = branch.count; status->xOf = status->x.load(); }
         const int W = c.W;
         const uint64_t* cur = &c.alive[(size_t)L * W];
         uint64_t* nxt = &c.alive[(size_t)(L + 1) * W];
         const bool aligned = alignedAnd && &c == &local;
+        // U1F_TEAM: the first-row branches are shared out by teamNext; this thread takes branch k
+        // only when the counter gave it k.
+        const bool team = teamMode && firstRow;
+        int branchNo = 0, mine = team ? teamNext.fetch_add(1) : -1;
 
         for (int w = branch.first; w < branch.first + branch.words; w++) {
             for (uint64_t bits = cur[w]; bits; bits &= bits - 1) {
                 if (jobStop || stopPass.load(std::memory_order_relaxed)) return;
-                if (firstRow) status->x.fetch_add(1, std::memory_order_relaxed);
+                if (team) {
+                    const int k = branchNo++;
+                    if (k != mine) continue;
+                    mine = teamNext.fetch_add(1);
+                    status->x = k + 1;
+                } else if (firstRow) status->x.fetch_add(1, std::memory_order_relaxed);
+                if (secondRow) status->y.fetch_add(1, std::memory_order_relaxed);
                 const int v = 64 * w + ctz64(bits);
+                if (canonDepth && 4 + (int)chosen.size() <= canonDepth && 4 + (int)chosen.size() >= canonMin &&
+                    !canonOK(*c.cand[v])) {
+                    canonCuts.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
                 if (trackDeep) noteDeep(root, chosen, c.cand[v]);
-                const uint64_t* a = &c.adj[(size_t)v * W];
+                const uint64_t* a = c.row(v);
                 int n = 0, empties = 0;
                 const int allowed = nAct - need;
                 // Local matrix: W is a multiple of 4 and every row of it is 32-byte aligned, so
@@ -740,11 +874,12 @@ class Worker {
         std::vector<std::vector<const Match*>> local;
         int words = 0, nonEmpty = 0;
         std::vector<Range> ranges;
-        for (size_t p = maxMode ? 0 : job.firstPart + 1; p < parts.size(); p++) {
+        const bool orbitJobs = maxMode && !fixedStart;
+        for (size_t p = orbitJobs ? 0 : job.firstPart + 1; p < parts.size(); p++) {
             if ((int)p == job.firstPart) continue;
             std::vector<const Match*> keep;
             for (size_t i = 0; i < parts[p].size(); i++) {
-                if (maxMode && orbitOf[p][i] < job.orbit) continue;
+                if (orbitJobs && orbitOf[p][i] < job.orbit) continue;
                 if (compat(*root, parts[p][i])) keep.push_back(&parts[p][i]);
             }
             if (keep.empty()) continue;
@@ -839,9 +974,17 @@ class Worker {
         for (size_t i = 0; i < local.size(); i++)
             for (const Match* m : local[i]) flat[i].push_back(*m);
         const bool powOnly = !useWalk && !checkPow;      // the power test needs no edge prefilter
-        for (size_t i = 0; i < local.size(); i++)
-            for (size_t k = i + 1; k < local.size(); k++)
-                for (size_t x = 0; x < flat[i].size(); x++) {
+        // Rows of the earlier group of each pair, in chunks of 64 taken from a counter, so that
+        // U1F_TEAM fills the matrix on all threads (each row is written by one thread only).
+        std::vector<std::pair<int, int>> chunks;         // (group i, first x)
+        for (size_t i = 0; i + 1 < local.size(); i++)
+            for (size_t x = 0; x < flat[i].size(); x += 64) chunks.push_back({ (int)i, (int)x });
+        std::atomic<size_t> nextChunk{0};
+        const auto fill = [&] {
+            for (size_t ch; (ch = nextChunk.fetch_add(1)) < chunks.size();) {
+                const size_t i = chunks[ch].first, xEnd = std::min(flat[i].size(), (size_t)chunks[ch].second + 64);
+                for (size_t k = i + 1; k < local.size(); k++)
+                for (size_t x = chunks[ch].second; x < xEnd; x++) {
                     const Match& mx = flat[i][x];
                     uint64_t* row = &top.adj[(size_t)(64 * ranges[i].first + x) * W + ranges[k].first];
                     const size_t n = flat[k].size();
@@ -857,6 +1000,14 @@ class Worker {
                         row[y0 / 64] = acc;
                     }
                 }
+            }
+        };
+        if (buildThreads > 1) {
+            std::vector<std::thread> pool;
+            for (int t = 0; t < buildThreads; t++) pool.emplace_back(fill);
+            for (auto& t : pool) t.join();
+        } else
+            fill();
         // Only the rows of the earlier group were written, in order. The mirror half is filled by
         // transposing 64 x 64 tiles (groups start on word boundaries), instead of one scattered
         // write per compatible pair, which in a matrix of GBs misses the cache every time.
@@ -880,23 +1031,96 @@ class Worker {
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - buildStart).count());
             return;
         }
+        buildSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - buildStart).count();
+        if (status) status->buildMs = (int)(1000 * buildSec);
+        if (buildOut) {                         // U1F_TEAM: hand the matrix over, search elsewhere
+            std::swap(*buildOut, top);
+            outNonEmpty = nonEmpty;
+            outNeed = need;
+            return;
+        }
         dfs(top, 0, nonEmpty, need);
     }
 
+    Ctx* buildOut = nullptr;                    // U1F_TEAM: runJob only builds, into this
+    int outNonEmpty = 0, outNeed = 0;
+
 public:
+    // U1F_TEAM, step 1 (one worker): build job i's matrix into `out`, filled on buildThreads
+    // threads. False when the job has too few rows (nothing to search).
+    bool buildShared(const Job& job, Ctx& out, int& nonEmpty, int& need, double& sec) {
+        status = &threadStatus[0];
+        root = job.root;
+        chosen.clear();
+        buildOut = &out;
+        outNonEmpty = outNeed = 0;
+        out.W = 0;
+        runJob(job);
+        buildOut = nullptr;
+        nonEmpty = outNonEmpty;
+        need = outNeed;
+        sec = buildSec;
+        return out.W > 0 && need > 0;
+    }
+
+    // U1F_TEAM, step 2 (every worker, own thread tid): search the shared matrix, taking first-row
+    // branches from teamNext. Counts stay in the worker until addCounts.
+    void searchShared(const Job& job, const Ctx& sh, int nonEmpty, int need, int tid, int jobNo, double build) {
+        status = &threadStatus[tid];
+        found = nodes = nMid = nLocal = 0;
+        jobStop = false;
+        curJob = jobNo;
+        atDepth.fill(0);
+        root = job.root;
+        chosen.clear();
+        status->job = jobNo;
+        status->x = status->n = 0;
+        status->y = status->m = 0;
+        status->xOf = -1;
+        status->deep = 3;
+        status->buildMs = (int)(1000 * build);
+        status->since = (std::chrono::steady_clock::now() - std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(build))).time_since_epoch().count();
+        status->phase = 2;
+        top.W = sh.W;
+        top.shared = sh.adj.data();
+        top.cand = sh.cand;
+        top.alive.assign((size_t)sh.W * (N + 2), 0);
+        std::copy(sh.alive.begin(), sh.alive.begin() + sh.W, top.alive.begin());
+        if (top.act.size() < (size_t)N + 2) top.act.resize((size_t)N + 2);
+        top.act[0] = sh.act[0];
+        dfs(top, 0, nonEmpty, need);
+        top.shared = nullptr;
+        status->phase = 0;
+    }
+
+    // U1F_TEAM, step 3: this worker's counts of the job into the pass totals and the job sums.
+    void addCounts(uint64_t& f, uint64_t& mids, uint64_t& locals) {
+        f += found;
+        mids += nMid;
+        locals += nLocal;
+        totalNodes += nodes;
+        for (auto& d : status->depth) d.store(0, std::memory_order_relaxed);
+        for (int d = 4; d < rowsWanted; d++) depthNodes[d] += atDepth[d];
+        found = 0;
+    }
     void run(int tid) {
         status = tid < kMaxThreads ? &threadStatus[tid] : nullptr;
         for (;;) {
             const size_t i = nextJob.fetch_add(1);
             if (i >= jobs.size() || stopPass.load()) { if (status) status->phase = 0; return; }
             if (smallKeep && smallDoneJobs.count(i + jobBase)) { jobsDone++; continue; }
-            found = nodes = 0;
+            found = nodes = nMid = nLocal = 0;
+            buildSec = 0;
             jobStop = false;
+            curJob = (int)(i + jobBase);
             atDepth.fill(0);
             atDepth[3] = 1;
             if (status) {
                 status->job = (int)(i + jobBase);
                 status->x = status->n = 0;
+                status->y = status->m = status->buildMs = 0;
+                status->xOf = -1;
                 status->deep = 3;
                 status->since = std::chrono::steady_clock::now().time_since_epoch().count();
                 status->phase = 1;
@@ -908,8 +1132,9 @@ public:
             if (smallRows && found) jobsHit++;
             if (smallRows) {                    // one line per finished job: number, time, result
                 const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - jobT0).count();
-                printf("%sjob %zu done, %.0f s, found %llu\n", found ? "HIT " : "", i + jobBase, sec,
-                    (unsigned long long)found);
+                printf("%sjob %zu done, %.0f s (matrix %.0f s, %llu mid + %llu local compactions), found %llu\n",
+                    found ? "HIT " : "", i + jobBase, sec, buildSec, (unsigned long long)nMid,
+                    (unsigned long long)nLocal, (unsigned long long)found);
                 fflush(stdout);
             }
             if (smallKeep && smallDone) {
@@ -939,9 +1164,18 @@ static void printThreads(int threads) {
             std::chrono::steady_clock::period::den;
         if (phase == 1)
             printf("    thread %d: job %d, building its matrix, %.0f s\n", t, s.job.load(), sec);
-        else
-            printf("    thread %d: job %d, branch %d of %d, deepest %d rows, %.0f s\n", t, s.job.load(), s.x.load(),
-                s.n.load(), s.deep.load(), sec);
+        else {
+            // Done fraction of the search: whole first-row branches before x, plus the share of
+            // branch x given by its second-row branch y of m. Estimate = build + search / fraction.
+            const int x = s.x.load(), n = s.n.load(), y = s.y.load(), m = s.m.load();
+            const double build = s.buildMs.load() / 1000.0;
+            double frac = 0;
+            if (n > 0 && x > 0) frac = (x - 1 + (s.xOf.load() == x && m > 0 ? (double)(y > 0 ? y - 1 : 0) / m : 0)) / n;
+            char est[64] = "";
+            if (frac > 0) snprintf(est, sizeof est, ", %.2f%% done, job est. %.0f s", 100 * frac, build + (sec - build) / frac);
+            printf("    thread %d: job %d, branch %d of %d (%d of %d), deepest %d rows, %.0f s%s\n", t, s.job.load(),
+                x, n, y, m, s.deep.load(), sec, est);
+        }
     }
 }
 
@@ -985,6 +1219,95 @@ static void runPass(int threads) {
         }
     }
     for (auto& t : pool) t.join();
+}
+
+// U1F_TEAM: the jobs one after another, each on all threads (see teamMode). Same progress lines,
+// job lines and .done records as runPass.
+static void runTeam(int threads) {
+    for (auto& s : threadStatus) {
+        s.phase = 0;
+        for (auto& d : s.depth) d.store(0, std::memory_order_relaxed);
+    }
+    jobsDone = 0;
+    totalFound = 0;
+    totalNodes = 0;
+    for (auto& d : depthNodes) d = 0;
+    stopPass = false;
+    buildThreads = threads;
+    std::vector<std::unique_ptr<Worker>> team;
+    for (int t = 0; t < threads; t++) team.push_back(std::make_unique<Worker>());
+    Ctx shared;
+    const auto t0 = std::chrono::steady_clock::now();
+    double lastPrint = 0;
+    const auto progress = [&] {
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (s - lastPrint < 60) return;
+        lastPrint = s;
+        printf("  %.0f s: %zu of %zu jobs, found %llu; %s\n", s, jobsDone.load(), jobs.size(),
+            (unsigned long long)totalFound.load(), depthLine(true).c_str());
+        {
+            std::lock_guard<std::mutex> g(smallLock);
+            printf("    classes recorded: %zu; current job: %d\n", smallClasses.size(), threadStatus[0].job.load());
+        }
+        if (threadLines) printThreads(threads);
+        fflush(stdout);
+    };
+    for (size_t i = 0; i < jobs.size(); i++) {
+        if (smallDoneJobs.count(i + jobBase)) { jobsDone++; continue; }
+        const auto jobT0 = std::chrono::steady_clock::now();
+        ThreadStatus& s0 = threadStatus[0];
+        s0.job = (int)(i + jobBase);
+        s0.x = s0.n = 0;
+        s0.since = jobT0.time_since_epoch().count();
+        s0.phase = 1;
+        int nonEmpty = 0, need = 0;
+        double build = 0;
+        bool built = false;
+        std::atomic<bool> buildDone{false};
+        std::thread builder([&] {
+            built = team[0]->buildShared(jobs[i], shared, nonEmpty, need, build);
+            buildDone = true;
+        });
+        while (!buildDone.load()) {             // progress lines also while the matrix is built
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            progress();
+        }
+        builder.join();
+        s0.phase = 0;
+        uint64_t found = 0, mids = 0, locals = 0;
+        if (built) {
+            teamNext = 0;
+            running = threads;
+            std::vector<std::thread> pool;
+            for (int t = 0; t < threads; t++)
+                pool.emplace_back([&, t] {
+                    team[t]->searchShared(jobs[i], shared, nonEmpty, need, t, (int)(i + jobBase), build);
+                    running--;
+                });
+            while (running.load() > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                progress();
+            }
+            for (auto& t : pool) t.join();
+            for (auto& w : team) w->addCounts(found, mids, locals);
+        }
+        depthNodes[3] += 1;
+        depthNodes[rowsWanted] += found;
+        totalFound += found;
+        if (found) jobsHit++;
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - jobT0).count();
+        printf("%sjob %zu done, %.0f s (matrix %.0f s, %llu mid + %llu local compactions, %llu canon cuts), found %llu\n",
+            found ? "HIT " : "", i + jobBase, sec, build, (unsigned long long)mids, (unsigned long long)locals,
+            (unsigned long long)canonCuts.exchange(0), (unsigned long long)found);
+        fflush(stdout);
+        if (smallDone) {
+            std::lock_guard<std::mutex> g(smallLock);
+            fprintf(smallDone, "%zu\n", i + jobBase);
+            fflush(smallDone);
+        }
+        jobsDone++;
+    }
+    buildThreads = 1;
 }
 
 // Read one class file written by writeClasses: its type, its number of rows and its records.
@@ -1377,14 +1700,48 @@ static int run(int argc, char** argv) {
             });
         for (auto& t : pool) t.join();
     }
-    const std::string tag = std::string(argv[2]) + (cycle4First ? "_c4first" : "");
+    std::string tag = std::string(argv[2]) + (cycle4First ? "_c4first" : "") + (fixedStart ? "_fs" : "");
+    // A list of partners of 0 as a bit set; false (after a message) when one is not a row's partner.
+    const auto partnerSet = [](const char* var, const char* s, uint32_t& set) {
+        set = 0;
+        for (const char* q = s; *q;) {
+            char* e;
+            const long w = strtol(q, &e, 10);
+            if (e == q) { q++; continue; }
+            if (w <= 0 || w >= N || w == R1[0] || w == R2[0]) { printf("%s: %ld is not a row's partner of 0\n", var, w); return false; }
+            set |= 1u << w;
+            q = e;
+        }
+        return true;
+    };
+    const auto setName = [](uint32_t set) {
+        std::string s;
+        for (int w = 1; w < N; w++) if ((set >> w) & 1) s += (s.empty() ? "" : "-") + std::to_string(w);
+        return s;
+    };
+    if (const char* s = getenv("U1F_C4LIST")) {
+        // The listed rows are c4 (0 on a 4-cycle with R1), every other row is "not c4".
+        if (!cycle4First) { printf("U1F_C4LIST needs U1F_CYCLE4FIRST\n"); return 2; }
+        uint32_t list;
+        if (!partnerSet("U1F_C4LIST", s, list)) return 2;
+        uint32_t all = 0;
+        for (int w = 1; w < N; w++) if (w != R1[0] && w != R2[0]) all |= 1u << w;
+        c4Not = all & ~list;
+        if (c4Not) tag += "_not" + setName(c4Not);
+    }
     if (cycle4First) {
         if (cycles[0] != 4) { printf("U1F_CYCLE4FIRST needs a 4-cycle in the type\n"); return 2; }
         // 0 -m-> p -R1-> q -m-> R1(0) -R1-> 0 closes a 4-cycle exactly when m[q] = R1[0].
         for (auto& p : parts)
             p.erase(std::remove_if(p.begin(), p.end(),
-                [](const Match& m) { return m[R1[m[0]]] != R1[0]; }), p.end());
-        printf("U1F_CYCLE4FIRST: SUBSET search, only candidates with vertex 0 on a 4-cycle with row 1\n");
+                [](const Match& m) {
+                    return ((c4Rows >> m[0]) & 1) && (m[R1[m[0]]] == R1[0]) == (((c4Not >> m[0]) & 1) != 0);
+                }), p.end());
+        if (c4Rows != ~0u || c4Not) {
+            printf("U1F_C4LIST pattern: rows with partner of 0 in { %s } have 0 NOT on a 4-cycle with row 1,"
+                " all other rows have it on one\n", setName(c4Not).c_str());
+        } else
+            printf("U1F_CYCLE4FIRST: SUBSET search, only candidates with vertex 0 on a 4-cycle with row 1\n");
     }
     std::sort(parts.begin(), parts.end(),
         [](const std::vector<Match>& a, const std::vector<Match>& b) { return a.size() < b.size(); });
@@ -1478,7 +1835,15 @@ static int run(int argc, char** argv) {
                     if (seen.insert(c).second) all.push_back(c);
                 }
             orbitGens.clear();
-            for (const auto& h : all) if (h[0] == 0) orbitGens.push_back(h);
+            for (const auto& h : all) {
+                if (h[0] != 0) continue;
+                uint32_t imgNot = 0, imgRows = 0;       // both pattern sets must map to themselves
+                for (int w = 1; w < N; w++) {
+                    if ((c4Not >> w) & 1) imgNot |= 1u << h[w];
+                    if ((c4Rows >> w) & 1) imgRows |= 1u << h[w];
+                }
+                if (imgNot == c4Not && (c4Rows == ~0u || imgRows == c4Rows)) orbitGens.push_back(h);
+            }
         }
         for (const auto& g : orbitGens)
             for (const auto& e : index) {
@@ -1496,7 +1861,7 @@ static int run(int argc, char** argv) {
         size_t bestCount = SIZE_MAX, orbits = 0;
         for (int x = 0; x < (int)candidates; x++) orbits += find(x) == x;
         std::vector<int> mark(candidates, -1);
-        if (maxMode) {
+        if (maxMode && !fixedStart) {
             // One job per orbit, rooted at the orbit's first member.
             std::vector<int> number(candidates, -1);
             int nextOrbit = 0;
@@ -1523,10 +1888,36 @@ static int run(int argc, char** argv) {
                 if (n < bestCount) { bestCount = n; bestPart = p; }
             }
             std::swap(parts[0], parts[bestPart]);
+            if (!parts[0].empty()) {
+                // Classes of the starter row with no member having 0 on a 4-cycle with R1.
+                std::vector<char> seen(candidates, 0), c4(candidates, 0);
+                for (const Match& m : parts[0]) {
+                    const int o = find(index[m]);
+                    seen[o] = 1;
+                    if (m[R1[m[0]]] == R1[0]) c4[o] = 1;
+                }
+                size_t noC4 = 0;
+                for (size_t o = 0; o < candidates; o++) noC4 += seen[o] && !c4[o];
+                printf("starters: the row where 0 is paired with %d (%zu candidates, %zu classes, %zu of them"
+                    " with no member c4)\n", parts[0][0][0], parts[0].size(), bestCount, noC4);
+            }
             std::vector<char> taken(candidates, 0);
+            std::vector<int> jobOf(candidates, -1);
             for (const Match& m : parts[0]) {
                 const int o = find(index[m]);
-                if (!taken[o]) { taken[o] = 1; jobs.push_back({ &m, 0 }); }
+                if (!taken[o]) { taken[o] = 1; jobOf[o] = (int)jobs.size(); jobs.push_back({ &m, 0 }); }
+            }
+            if (getenv("U1F_CANON")) {
+                if (!fixedStart || cycle4First || !maxMode) {
+                    printf("U1F_CANON needs a max shard with U1F_FIXEDSTART and no U1F_CYCLE4FIRST\n");
+                    return 2;
+                }
+                int a = 0, b = 0;
+                const int got = sscanf(getenv("U1F_CANON"), "%d %d", &a, &b);
+                if (got == 2) { canonMin = std::max(4, a); canonDepth = b; }
+                else canonDepth = a;
+                starterPartner = parts[0].empty() ? -1 : parts[0][0][0];
+                for (const Match& m : parts[0]) starterClass[m] = jobOf[find(index[m])];
             }
         }
         printf("%zu orbits of candidates under the fixed pair's symmetries\n", orbits);
@@ -1544,6 +1935,19 @@ static int run(int argc, char** argv) {
                 for (int v = 0; v < N; v++) c[v] = g[pairGroup[i][v]];
                 if (group.insert(c).second) pairGroup.push_back(c);
             }
+        if (canonDepth > 0) {
+            std::set<std::pair<int, int>> pre;
+            for (const auto& h : pairGroup) {
+                int i0 = -1, iS = -1;
+                for (int v = 0; v < N; v++) {
+                    if (h[v] == 0) i0 = v;
+                    if (h[v] == starterPartner) iS = v;
+                }
+                if (pre.insert({ i0, iS }).second) canonH.push_back({ h, i0, iS });
+            }
+            printf("U1F_CANON: starter-minimality prune on partials of %d..%d rows, %zu of %zu pair symmetries"
+                " (starter row: 0 paired with %d)\n", canonMin, canonDepth, canonH.size(), pairGroup.size(), starterPartner);
+        }
     }
     else {
         for (int i = 0; i < (int)parts.size() && (int)parts.size() - i >= need; i++)
@@ -1580,7 +1984,11 @@ static int run(int argc, char** argv) {
         const std::string smallName = "K" + std::to_string(N) + "_U1F_small_" + tag + "_k" + std::to_string(K) +
             "_" + std::to_string(first) + "-" + std::to_string(last) + ".txt";
         if (smallKeep) openSmall(smallName, K);
-        runPass(threads);
+        if (teamMode) {
+            if (!smallKeep) { printf("U1F_TEAM needs U1F_SMALLROWS and U1F_SMALLKEEP\n"); return 2; }
+            runTeam(threads);
+        } else
+            runPass(threads);
         if (smallKeep) {
             if (smallPart) fclose(smallPart);
             if (smallDone) fclose(smallDone);

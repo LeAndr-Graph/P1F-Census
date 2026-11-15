@@ -50,6 +50,9 @@ Search restrictions (each changes what is searched — read the "proves" column)
 | `U1F_CYCLE4FIRST=1` | keep only candidates with vertex 0 on a 4-cycle with R1 (types with a 4-cycle); orbits use only symmetries fixing 0, R1, R2; files tagged `_c4first` | **subset only**: a find is real, 0 proves nothing about the full type |
 | `U1F_SMALLROWS=1` (max shard) | each job keeps only its K-3 rows with the fewest root-compatible candidates; matrix ~ (K/N)^2; stops a job at its first find; prints `job j done, s s, found f` per finished job (`HIT job j ...` when f > 0) | job without HIT has no U1F (every U1F has a row in each of those groups) |
 | `U1F_SMALLKEEP=1` (with SMALLROWS) | do not stop at the first find: keep every K-row class (canonical hash only), appended to `<file>.part`; finished jobs to `<file>.done`; **resumable** | the kept classes are the starters for `continue` |
+| `U1F_C4LIST="w1 w2 ..."` (with CYCLE4FIRST) | pattern: the rows whose partner of 0 is listed keep only c4 candidates (0 on a 4-cycle with R1), every other row only non-c4 ones; orbits use the symmetries keeping the list; files tagged `_not...` | patterns are disjoint; all of them together = the full search |
+| `U1F_FIXEDSTART=1` (max shard) | roots: one per symmetry class of the row meeting the fewest classes (4.16: the row 0-2, 9,521 starters), no skipping of earlier orbits; files tagged `_fs` | every U1F has a row there: same coverage as the orbit jobs |
+| `U1F_CANON="MIN MAX"` or `"MAX"` (FIXEDSTART, no CYCLE4FIRST) | adding a row to a partial of MIN..MAX rows: every pair (new row, earlier row) is mapped to (R1, R2); if the image's starter-row member is in an earlier starter class, the branch is cut; job line counts the cuts | sound (the U1F is found from the earlier starter); 4.16 job 4760: rows 9-11 = same time, 6x fewer K-row classes; shallow windows cost more than they cut |
 | `U1F_FIXEDROWS=1` (rows < N-1) | whole run on the rows-2 partner groups with the fewest candidates; roots = all of the smallest group; stops at first find | 0 = no U1F of type T; a find proves nothing |
 | `U1F_JOBS="first last"` (with FIXEDROWS) | run only root jobs [first, last) | — |
 
@@ -58,7 +61,8 @@ Output and diagnostics:
 | Variable | Effect |
 |---|---|
 | `U1F_QUIET=1` | no "k task exit ok" at the end (shards) |
-| `U1F_THREADLINES=1` | per-thread lines under each progress line: job, branch x of n, deepest rows |
+| `U1F_THREADLINES=1` | per-thread lines under each progress line: job, branch x of n (and y of m of the second row), deepest rows, % done and the job's estimated total time (checked: 80 s est. vs 79 s) |
+| `U1F_TEAM=1` (max shard with SMALLKEEP) | one job at a time on all threads: the job's matrix is built once (fill on all threads) and shared, the threads take the first-row branches from a counter; memory = one matrix (4.16 full fixed-start ~6 GB on 8 threads); identical classes |
 | `U1F_BUILDONLY=1` | build each job's matrix, print its size and time, skip the search |
 | `U1F_POOLSTAT=s` | per job, kept list and pool sizes for s sampled candidates; skip the search |
 | `U1F_CHECKPOW=1` | run the power test and the cycle walk on every pair; stop at the first difference |
