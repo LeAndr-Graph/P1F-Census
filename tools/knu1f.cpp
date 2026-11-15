@@ -38,6 +38,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -369,6 +370,21 @@ static std::vector<int> canonRank;
 // under all pair symmetries and the exchange of R1 and R2, so one map per unordered pair is enough.
 static std::unordered_map<Match, int, MatchHash, MatchEq> candOrbit;
 static bool orbitCanon = false;
+// env U1F_CANONPAIRS (orbit jobs with U1F_CANONFILTER): the same rule on 5 rows, applied to every
+// compatible pair (X, Y) of the job's candidates while the matrix is filled: if a relabelling of a
+// pair of rows of a triple {X, Y, T}, T one of R1, R2, root, gives the third row in an earlier
+// orbit than the job's, the bit (X, Y) is cleared. Sound for the same reason (in the job of the
+// smallest orbit no subset of the U1F is ever cut).
+static const bool canonPairs = getenv("U1F_CANONPAIRS") != nullptr;
+// U1F_CANONPAIRS=o: only jobs of orbit >= o (default 1; 4.16 jobs below ~50 cut under 1% of pairs).
+static const int pairsFrom = getenv("U1F_CANONPAIRS") && atoi(getenv("U1F_CANONPAIRS")) > 0 ? atoi(getenv("U1F_CANONPAIRS")) : 1;
+static std::atomic<uint64_t> pairTests{0}, pairCuts{0};
+// Diagnostic, env U1F_PAIRSTAT=s (with U1F_CANONFILTER, orbit jobs): per job, s random compatible
+// pairs of its kept candidates are tested with the U1F_CANONPAIRS rule; prints the share cut and
+// the time per test. No matrix, no search.
+static const int pairStat = getenv("U1F_PAIRSTAT") ? atoi(getenv("U1F_PAIRSTAT")) : 0;
+// env U1F_LAZYROWS: rows of the cache-sized local matrix are built on first use (see compact).
+static const bool lazyRows = getenv("U1F_LAZYROWS") != nullptr;
 struct ClassStore { std::vector<ClassRecord> classes; std::set<Hash> seen; std::mutex lock; };
 static ClassStore results, deep;
 static bool trackDeep = false;
@@ -771,9 +787,13 @@ class Worker {
             words += w;
         }
         if (alignedAnd) words = (words + 3) & ~3;        // whole 32-byte blocks per row
+        // U1F_LAZYROWS: the cache-sized local matrix gets its rows only when the search first reads
+        // them (localRow); most subtrees die after reading a few of their rows.
+        const bool lazy = lazyRows && &local == &this->local;
         local.W = words;
         local.cand.assign((size_t)words * 64, nullptr);
-        local.adj.assign((size_t)words * 64 * words, 0);
+        if (!lazy) local.adj.assign((size_t)words * 64 * words, 0);
+        else if (local.adj.size() < (size_t)words * 64 * words) local.adj.resize((size_t)words * 64 * words);
         local.alive.assign((size_t)words * (N + 2), 0);
         if (local.act.size() < (size_t)N + 2) local.act.resize((size_t)N + 2);
         global.assign((size_t)words * 64, -1);
@@ -788,6 +808,15 @@ class Worker {
                     p++;
                 }
             local.act[0][j] = ranges[j];
+        }
+        if (lazy) {
+            lzSrc = &top;
+            lzCur = cur;
+            lzN = nAct;
+            for (int j = 0; j < nAct; j++) { lzSR[j] = top.act[L][j]; lzR[j] = ranges[j]; }
+            lzGlobal = global;
+            lzReady.assign((size_t)words * 64, 0);
+            return;
         }
         for (int i = 0; i < words * 64; i++) {
             if (global[i] < 0) continue;
@@ -806,6 +835,35 @@ class Worker {
             }
         }
     }
+
+    // U1F_LAZYROWS: what compact() kept to build a row of `local` on its first read.
+    const Ctx* lzSrc = nullptr;
+    const uint64_t* lzCur = nullptr;
+    int lzN = 0;
+    std::array<Range, 32> lzSR, lzR;
+    std::vector<int> lzGlobal;
+    std::vector<uint8_t> lzReady;
+    const uint64_t* localRow(int i) {
+        uint64_t* dst = &local.adj[(size_t)i * local.W];
+        if (!lzReady[i]) {
+            memset(dst, 0, (size_t)local.W * sizeof(uint64_t));
+            const uint64_t* a = lzSrc->row(lzGlobal[i]);
+            for (int j = 0; j < lzN; j++) {
+                int p = 64 * lzR[j].first;
+                for (int u = lzSR[j].first; u < lzSR[j].first + lzSR[j].words; u++) {
+                    const uint64_t m = lzCur[u];
+                    if (!m) continue;
+                    const int k = popcnt64(m);
+                    putBits(dst, p, pext64(a[u], m), k);
+                    p += k;
+                }
+            }
+            lzReady[i] = 1;
+            nLazyRows++;
+        }
+        return dst;
+    }
+    uint64_t nLazyRows = 0;
 
     // c.act[L][0..nAct) are rows with at least one candidate; nAct >= need >= 1.
     void dfs(Ctx& c, int L, int nAct, int need) {
@@ -863,7 +921,7 @@ class Worker {
                     continue;
                 }
                 if (trackDeep) noteDeep(root, chosen, c.cand[v]);
-                const uint64_t* a = c.row(v);
+                const uint64_t* a = lazyRows && &c == &local ? localRow(v) : c.row(v);
                 int n = 0, empties = 0;
                 const int allowed = nAct - need;
                 // Local matrix: W is a multiple of 4 and every row of it is 32-byte aligned, so
@@ -984,6 +1042,45 @@ class Worker {
             nonEmpty = need;
         }
 
+        if (pairStat > 0 && orbitCanon) {
+            const Match* third[3] = { &R1, &R2, root };
+            const auto low = [&](const int8_t* s, const Match& Z) {
+                Match img{};
+                for (int v = 0; v < N; v++) img[s[v]] = s[Z[v]];
+                const auto it = candOrbit.find(img);
+                return it != candOrbit.end() && it->second < curOrbit;
+            };
+            uint64_t st = 0x9E3779B97F4A7C15ULL ^ (uint64_t)(curOrbit + 1) * 0xD1B54A32D192ED03ULL;
+            const auto rnd = [&] { st ^= st << 13; st ^= st >> 7; st ^= st << 17; return st; };
+            size_t K = 0, tests = 0, cuts = 0, tried = 0;
+            for (const auto& g : local) K += g.size();
+            const auto t0 = std::chrono::steady_clock::now();
+            while (tests < (size_t)pairStat && tried < 200 * (size_t)pairStat && local.size() > 1) {
+                const size_t i = rnd() % local.size(), k = rnd() % local.size();
+                if (i == k) continue;
+                const Match& X = *local[i][rnd() % local[i].size()];
+                const Match& Y = *local[k][rnd() % local[k].size()];
+                tried++;
+                if (!compat(X, Y)) continue;
+                tests++;
+                bool cut = false;
+                int8_t s[32];
+                for (int t = 0; t < 3 && !cut; t++) {
+                    toStandardFast(X, *third[t], s); cut = low(s, Y);
+                    if (!cut) { toStandardFast(Y, *third[t], s); cut = low(s, X); }
+                }
+                if (!cut) { toStandardFast(X, Y, s); for (int t = 0; t < 3 && !cut; t++) cut = low(s, *third[t]); }
+                cuts += cut;
+            }
+            const double us = 1e6 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            printf("PAIRSTAT job %d: kept %zu in %zu groups; compatible %.2f%% of sampled pairs; %zu tested, "
+                "%.1f%% cut; %.2f us per tested pair (incl. sampling)\n", curOrbit, K, local.size(),
+                100.0 * tests / std::max<size_t>(1, tried), tests, 100.0 * cuts / std::max<size_t>(1, tests),
+                us / std::max<size_t>(1, tests));
+            fflush(stdout);
+            return;
+        }
+
         if (poolStat > 0) {
             size_t K = 0, sg = 0;                    // sg: the smallest group ("small" is a Windows macro)
             for (size_t i = 0; i < local.size(); i++) {
@@ -1050,6 +1147,33 @@ class Worker {
         for (size_t i = 0; i < local.size(); i++)
             for (const Match* m : local[i]) flat[i].push_back(*m);
         const bool powOnly = !useWalk && !checkPow;      // the power test needs no edge prefilter
+        // U1F_CANONPAIRS: per candidate X the three relabellings (X, T) -> standard pair, T = R1,
+        // R2, root; the pair test applies them to Y and walks (X, Y) once.
+        const bool pairCanon = orbitCanon && canonPairs && curOrbit >= pairsFrom;
+        using Sig = std::array<int8_t, 96>;
+        std::vector<std::vector<Sig>> sig(pairCanon ? local.size() : 0);
+        const Match* third[3] = { &R1, &R2, root };
+        if (pairCanon)
+            for (size_t i = 0; i < local.size(); i++) {
+                sig[i].resize(flat[i].size());
+                for (size_t x = 0; x < flat[i].size(); x++)
+                    for (int t = 0; t < 3; t++) toStandardFast(flat[i][x], *third[t], &sig[i][x][32 * t]);
+            }
+        const auto lowImage = [&](const int8_t* s, const Match& Z) {
+            Match img{};
+            for (int v = 0; v < N; v++) img[s[v]] = s[Z[v]];
+            const auto it = candOrbit.find(img);
+            return it != candOrbit.end() && it->second < curOrbit;
+        };
+        const auto pairOK = [&](const Match& X, const Sig& sx, const Match& Y, const Sig& sy) {
+            for (int t = 0; t < 3; t++)
+                if (lowImage(&sx[32 * t], Y) || lowImage(&sy[32 * t], X)) return false;
+            int8_t s[32];
+            toStandardFast(X, Y, s);
+            for (int t = 0; t < 3; t++)
+                if (lowImage(s, *third[t])) return false;
+            return true;
+        };
         // Rows of the earlier group of each pair, in chunks of 64 taken from a counter, so that
         // U1F_TEAM fills the matrix on all threads (each row is written by one thread only).
         std::vector<std::pair<int, int>> chunks;         // (group i, first x)
@@ -1058,6 +1182,7 @@ class Worker {
         std::atomic<size_t> nextChunk{0};
         const auto fill = [&] {
             for (size_t ch; (ch = nextChunk.fetch_add(1)) < chunks.size();) {
+                if (stopPass.load(std::memory_order_relaxed)) break;   // U1F_MAXSEC during the build
                 const size_t i = chunks[ch].first, xEnd = std::min(flat[i].size(), (size_t)chunks[ch].second + 64);
                 for (size_t k = i + 1; k < local.size(); k++)
                 for (size_t x = chunks[ch].second; x < xEnd; x++) {
@@ -1073,6 +1198,16 @@ class Worker {
                             for (size_t y = y0; y < y1; y++)
                                 if ((!edgeFilter || disjoint(edges[i][x], edges[k][y])) && compat(mx, flat[k][y]))
                                     acc |= 1ULL << (y - y0);
+                        if (pairCanon && acc) {
+                            uint64_t cut = 0;
+                            for (uint64_t b = acc; b; b &= b - 1) {
+                                const size_t y = y0 + ctz64(b);
+                                if (!pairOK(mx, sig[i][x], flat[k][y], sig[k][y])) cut |= b & (~b + 1);
+                            }
+                            pairTests.fetch_add(popcnt64(acc), std::memory_order_relaxed);
+                            pairCuts.fetch_add(popcnt64(cut), std::memory_order_relaxed);
+                            acc &= ~cut;
+                        }
                         row[y0 / 64] = acc;
                     }
                 }
@@ -1214,7 +1349,7 @@ public:
                     (unsigned long long)nLocal, (unsigned long long)found);
                 fflush(stdout);
             }
-            if (smallKeep && smallDone) {
+            if (smallKeep && smallDone && !stopPass.load()) {   // not a job cut by U1F_MAXSEC
                 std::lock_guard<std::mutex> g(smallLock);
                 fprintf(smallDone, "%zu\n", i + jobBase);
                 fflush(smallDone);
@@ -1377,7 +1512,7 @@ static void runTeam(int threads) {
             found ? "HIT " : "", i + jobBase, sec, build, (unsigned long long)mids, (unsigned long long)locals,
             (unsigned long long)canonCuts.exchange(0), (unsigned long long)found);
         fflush(stdout);
-        if (smallDone) {
+        if (smallDone && !stopPass.load()) {   // not a job cut by U1F_MAXSEC
             std::lock_guard<std::mutex> g(smallLock);
             fprintf(smallDone, "%zu\n", i + jobBase);
             fflush(smallDone);
@@ -1982,6 +2117,55 @@ static int run(int argc, char** argv) {
                     for (size_t i = 0; i < parts[p].size(); i++) candOrbit[parts[p][i]] = orbitOf[p][i];
                 printf("U1F_CANONFILTER (orbit jobs): redundant roots skipped, candidates filtered at 4 rows\n");
             }
+            // Diagnostic, env U1F_ORBITSIZES=n: for the orbit jobs below n, the number of candidates in
+            // the orbit, and in the root's own row (the root's stabiliser is |group| / that). No search.
+            if (getenv("U1F_ORBITSIZES")) {
+                const int lim = atoi(getenv("U1F_ORBITSIZES"));
+                std::vector<int> all(nextOrbit, 0), own(nextOrbit, 0);
+                for (size_t p = 0; p < parts.size(); p++)
+                    for (size_t i = 0; i < parts[p].size(); i++) {
+                        all[orbitOf[p][i]]++;
+                        if ((int)p == jobs[orbitOf[p][i]].firstPart) own[orbitOf[p][i]]++;
+                    }
+                std::map<std::pair<int, int>, int> hist;      // (orbit size, members in the root's row)
+                for (int o = 0; o < std::min(lim, nextOrbit); o++) hist[{ all[o], own[o] }]++;
+                printf("ORBITSIZES jobs 0-%d: (orbit size, members in the root's row) -> jobs\n", std::min(lim, nextOrbit) - 1);
+                for (const auto& h : hist) printf("  %d, %d -> %d\n", h.first.first, h.first.second, h.second);
+                printf("  first 20 jobs:");
+                for (int o = 0; o < std::min(20, nextOrbit); o++) printf(" %d/%d", all[o], own[o]);
+                printf("\n");
+                return 0;
+            }
+            // Diagnostic, env U1F_OWNER=classes.txt (orbit jobs, with U1F_CANONFILTER): the job that
+            // must find each class = the smallest orbit met by any row of any copy relabelled by an
+            // ordered pair of its rows to (R1, R2). No search.
+            if (orbitCanon && getenv("U1F_OWNER")) {
+                std::string ftype;
+                int k = 0;
+                std::vector<ClassRecord> in;
+                if (!readClassFile(getenv("U1F_OWNER"), ftype, k, in)) return 3;
+                for (size_t c = 0; c < in.size(); c++) {
+                    const auto& rs = in[c].rows;
+                    int best = INT_MAX, hits = 0, missing = 0;
+                    for (size_t a = 0; a < rs.size(); a++)
+                        for (size_t b = 0; b < rs.size(); b++) {
+                            if (a == b) continue;
+                            const auto s = toStandard(rs[a], rs[b]);
+                            for (size_t z = 0; z < rs.size(); z++) {
+                                if (z == a || z == b) continue;
+                                Match img{};
+                                for (int v = 0; v < N; v++) img[s[v]] = s[rs[z][v]];
+                                const auto it = candOrbit.find(img);
+                                if (it == candOrbit.end()) { missing++; continue; }
+                                if (it->second < best) { best = it->second; hits = 0; }
+                                if (it->second == best) hits++;
+                            }
+                        }
+                    printf("OWNER class #%zu (|Aut| %llu): orbit job %d of %zu (%d images there, %d not candidates)\n",
+                        c + 1, (unsigned long long)in[c].aut, best, jobs.size(), hits, missing);
+                }
+                return 0;
+            }
         }
         else {
             std::vector<int> markC4(candidates, -1);
@@ -2132,6 +2316,9 @@ static int run(int argc, char** argv) {
         if (canonFilter && (canonDepth || orbitCanon))
             printf("U1F_CANONFILTER: %llu starters skipped, %llu candidates left out\n",
                 (unsigned long long)canonSkips.load(), (unsigned long long)canonDrops.load());
+        if (orbitCanon && canonPairs)
+            printf("U1F_CANONPAIRS: %llu of %llu compatible pairs cut\n",
+                (unsigned long long)pairCuts.load(), (unsigned long long)pairTests.load());
         if (smallKeep) {
             if (smallPart) fclose(smallPart);
             if (smallDone) fclose(smallDone);
@@ -2226,6 +2413,17 @@ static int run(int argc, char** argv) {
 
 // End of job, spoken as in Tt4: OK or not. U1F_QUIET=1 turns it off (shards).
 int main(int argc, char** argv) {
+    // Env U1F_MAXSEC=s (timing tests): stop the search after s seconds; the program then exits by
+    // itself. An unfinished job is not marked done.
+    if (getenv("U1F_MAXSEC") && atoi(getenv("U1F_MAXSEC")) > 0) {
+        const int s = atoi(getenv("U1F_MAXSEC"));
+        std::thread([s] {
+            std::this_thread::sleep_for(std::chrono::seconds(s));
+            printf("U1F_MAXSEC: stopped after %d s\n", s);
+            fflush(stdout);
+            stopPass = true;
+        }).detach();
+    }
     const int code = run(argc, argv);
     const char* quiet = std::getenv("U1F_QUIET");
     if (!(quiet && *quiet && *quiet != '0'))

@@ -57,6 +57,7 @@ Search restrictions (each changes what is searched — read the "proves" column)
 | `U1F_CANONFILTER=1` (max shard, no U1F_FIXEDSTART, no U1F_CANON) | orbit jobs: a root whose (R1, R2, root) relabels to a row of an earlier orbit is skipped; a candidate X whose (R1, R2, root, X) does is left out | sound (a U1F is searched in the job of the smallest orbit met by any row of any relabelled copy); identical class files on K12 4.8, K14 4.10, K14 6.8, K14 4.4.6, K16 4.4.4.4; 4.16 job 5000: 124 s, kept 77k of 187k |
 | `U1F_CANONC4LAST=1` (with U1F_CANON) | "earlier starter" of the canon rule: the starters with 0 on a 4-cycle with R1 (c4) rank after all the others (default: job number); job numbers do not change | sound (any fixed order is); 4.16 c4 starters then keep 58-73% of their candidates at 4 rows instead of 100%; identical class files on K12 4.8, K14 4.10, K14 4.4.6 |
 | `U1F_CANONSTAT=1` or `2` (with U1F_CANON) | diagnostic, no search: 1 = per job and row, candidates passing the 4-row test; 2 = per job, `CANONJOB j c4/not-c4 minimal/redundant` | — |
+| `U1F_CANONPAIRS=o` (orbit jobs, with U1F_CANONFILTER) | the same rule on 5 rows: while the matrix is filled, a compatible pair (X, Y) whose triple with one of R1, R2, root relabels to a row of an earlier orbit becomes a zero bit; only in jobs of orbit >= o (default 1; use 50 for 4.16) | sound; identical class files on K12 4.8, K14 4.10, K14 6.8, K14 4.4.6, K16 4.4.4.4; 4.16 cuts 6% of pairs at job 300, 19% at 1000, 65% at 5000 |
 | `U1F_FIXEDROWS=1` (rows < N-1) | whole run on the rows-2 partner groups with the fewest candidates; roots = all of the smallest group; stops at first find | 0 = no U1F of type T; a find proves nothing |
 | `U1F_JOBS="first last"` (with FIXEDROWS) | run only root jobs [first, last) | — |
 
@@ -74,6 +75,11 @@ Output and diagnostics:
 | `U1F_NOEDGE=1` | no edge-overlap prefilter (only with the walk) |
 | `U1F_LOCAL=n` | subtree size for the cache-sized local matrix (default 4096; 0 = off) |
 | `U1F_MID=n` | subtree size for a middle matrix, compacted once from the job's matrix; the local matrices are compacted from it (default 32768; 0 = off; 4.16 c4first K=11 job 0: 187 s vs 878 s) |
+| `U1F_LAZYROWS=1` | rows of the cache-sized local matrix are built when the search first reads them, not all at once (same results; 4.16 orbit job 5000, 1 thread: est. 711 s -> 285 s; job 2000: 5,171 s -> 4,775 s) |
+| `U1F_MAXSEC=s` | stop the search and the matrix build after s seconds and exit; a job stopped this way is not written to `.done` (timing tests) |
+| `U1F_OWNER=classes.txt` (orbit jobs, with U1F_CANONFILTER) | diagnostic, no search: the orbit job that must find each class (4.16 class of `AllResults`: job 16149) |
+| `U1F_PAIRSTAT=s` (orbit jobs, with U1F_CANONFILTER) | diagnostic, no search: per job, the share of s random compatible pairs the U1F_CANONPAIRS rule cuts |
+| `U1F_ORBITSIZES=n` | diagnostic, no search: orbit sizes of the first n orbit jobs |
 
 Compile-time: `/D U1F_ALIGNED_AND=1` (aligned AVX2 AND in the local matrix; measured no gain).
 
