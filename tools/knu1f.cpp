@@ -362,6 +362,13 @@ static std::atomic<uint64_t> canonCuts{0}, canonSkips{0}, canonDrops{0};
 // U1F_CANONC4LAST: the starters with 0 on a 4-cycle with R1 (c4) rank after all the others, so
 // that the c4 jobs are the ones cut (the images of their partials are mostly not-c4 starters).
 static std::vector<int> canonRank;
+// U1F_CANONFILTER with orbit jobs (max shard, no U1F_FIXEDSTART): the orbit number of every
+// candidate. A job of orbit o keeps a candidate X only if no relabelling of a pair of
+// (R1, R2, root, X) to the standard pair gives a row of an earlier orbit: a U1F is searched only in
+// the job of the smallest orbit met by any row of any of its relabelled copies. Orbits are closed
+// under all pair symmetries and the exchange of R1 and R2, so one map per unordered pair is enough.
+static std::unordered_map<Match, int, MatchHash, MatchEq> candOrbit;
+static bool orbitCanon = false;
 struct ClassStore { std::vector<ClassRecord> classes; std::set<Hash> seen; std::mutex lock; };
 static ClassStore results, deep;
 static bool trackDeep = false;
@@ -709,6 +716,30 @@ class Worker {
         return true;
     }
 
+    // Orbit-job version of the canon test (see candOrbit). jobLevel: the partial is (R1, R2, X).
+    int curOrbit = 0;
+    bool orbitCanonOK(const Match& X, bool jobLevel = false) {
+        const Match* rows[4];
+        int k = 0;
+        rows[k++] = &R1;
+        rows[k++] = &R2;
+        if (!jobLevel) rows[k++] = root;
+        rows[k++] = &X;
+        for (int y = 0; y < k - 1; y++) {
+            int8_t sigma[32];
+            toStandardFast(X, *rows[y], sigma);
+            for (int z = 0; z < k - 1; z++) {
+                if (z == y) continue;
+                Match img{};
+                const Match& Z = *rows[z];
+                for (int v = 0; v < N; v++) img[sigma[v]] = sigma[Z[v]];
+                const auto it = candOrbit.find(img);
+                if (it != candOrbit.end() && it->second < curOrbit) return false;
+            }
+        }
+        return true;
+    }
+
     void collectAll(Ctx& c, int L, int nAct) {
         std::vector<const Match*> rows = { &R1, &R2, root };
         rows.insert(rows.end(), chosen.begin(), chosen.end());
@@ -889,6 +920,8 @@ class Worker {
             return;
         }
         if (canonFilter && canonDepth && !canonOK(*root, true)) { canonSkips++; return; }
+        curOrbit = job.orbit;
+        if (orbitCanon && !orbitCanonOK(*root, true)) { canonSkips++; return; }
         if (trackDeep) noteDeep(root, chosen, nullptr);
         if (need == 0) {
             if (collecting) addPartial({ &R1, &R2, root });
@@ -908,6 +941,7 @@ class Worker {
                 if (orbitJobs && orbitOf[p][i] < job.orbit) continue;
                 if (!compat(*root, parts[p][i])) continue;
                 if (canonFilter && canonDepth && !canonOK(parts[p][i])) { canonDrops++; continue; }
+                if (orbitCanon && !orbitCanonOK(parts[p][i])) { canonDrops++; continue; }
                 keep.push_back(&parts[p][i]);
             }
             if (keep.empty()) continue;
@@ -1941,6 +1975,13 @@ static int run(int argc, char** argv) {
                     orbitOf[p][i] = number[o];
                 }
             }
+            if (canonFilter && !cycle4First) {
+                orbitCanon = true;
+                candOrbit.reserve(candidates);
+                for (size_t p = 0; p < parts.size(); p++)
+                    for (size_t i = 0; i < parts[p].size(); i++) candOrbit[parts[p][i]] = orbitOf[p][i];
+                printf("U1F_CANONFILTER (orbit jobs): redundant roots skipped, candidates filtered at 4 rows\n");
+            }
         }
         else {
             std::vector<int> markC4(candidates, -1);
@@ -2088,7 +2129,7 @@ static int run(int argc, char** argv) {
             runTeam(threads);
         } else
             runPass(threads);
-        if (canonFilter && canonDepth)
+        if (canonFilter && (canonDepth || orbitCanon))
             printf("U1F_CANONFILTER: %llu starters skipped, %llu candidates left out\n",
                 (unsigned long long)canonSkips.load(), (unsigned long long)canonDrops.load());
         if (smallKeep) {
