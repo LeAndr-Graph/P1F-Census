@@ -370,6 +370,49 @@ static std::vector<int> canonRank;
 // under all pair symmetries and the exchange of R1 and R2, so one map per unordered pair is enough.
 static std::unordered_map<Match, int, MatchHash, MatchEq> candOrbit;
 static bool orbitCanon = false;
+// The same map as an open-addressing table, one 16-byte slot per entry and usually one cache miss
+// per lookup (the canon tests make billions of them): word 0 = partners of vertices 0..11 (5 bits
+// each), word 1 = partners of 12..N-1 in bits 0..39, orbit + 1 in bits 40..63. Used when N <= 20
+// and the orbit numbers fit in 24 bits; otherwise orbitOfMatch falls back to candOrbit.
+static std::vector<std::array<uint64_t, 2>> orbitTable;
+static uint64_t orbitTableMask = 0;
+static inline void packMatch(const Match& m, uint64_t& a, uint64_t& b) {
+    a = b = 0;
+    for (int v = 0; v < 12 && v < N; v++) a |= (uint64_t)(uint8_t)m[v] << (5 * v);
+    for (int v = 12; v < N; v++) b |= (uint64_t)(uint8_t)m[v] << (5 * (v - 12));
+}
+static inline uint64_t mixKey(uint64_t a, uint64_t b) {
+    uint64_t h = a * 0x9E3779B97F4A7C15ULL ^ (b + 0x632BE59BD9B4E019ULL) * 0xC2B2AE3D27D4EB4FULL;
+    return h ^ (h >> 31);
+}
+static void buildOrbitTable() {
+    if (N > 20 || candOrbit.size() >= (1u << 23)) return;
+    size_t size = 1;
+    while (size < candOrbit.size() * 2) size <<= 1;
+    orbitTable.assign(size, { 0, 0 });
+    orbitTableMask = size - 1;
+    for (const auto& e : candOrbit) {
+        if (e.second + 1 >= (1 << 24)) { orbitTable.clear(); return; }
+        uint64_t a, b;
+        packMatch(e.first, a, b);
+        for (uint64_t s = mixKey(a, b) & orbitTableMask;; s = (s + 1) & orbitTableMask)
+            if (orbitTable[s][0] == 0) { orbitTable[s] = { a, b | (uint64_t)(e.second + 1) << 40 }; break; }
+    }
+}
+// Orbit number of a candidate, -1 if m is not one.
+static inline int orbitOfMatch(const Match& m) {
+    if (orbitTable.empty()) {
+        const auto it = candOrbit.find(m);
+        return it == candOrbit.end() ? -1 : it->second;
+    }
+    uint64_t a, b;
+    packMatch(m, a, b);
+    for (uint64_t s = mixKey(a, b) & orbitTableMask;; s = (s + 1) & orbitTableMask) {
+        const auto& t = orbitTable[s];
+        if (t[0] == 0) return -1;
+        if (t[0] == a && (t[1] & ((1ULL << 40) - 1)) == b) return (int)(t[1] >> 40) - 1;
+    }
+}
 // env U1F_CANONPAIRS (orbit jobs with U1F_CANONFILTER): the same rule on 5 rows, applied to every
 // compatible pair (X, Y) of the job's candidates while the matrix is filled: if a relabelling of a
 // pair of rows of a triple {X, Y, T}, T one of R1, R2, root, gives the third row in an earlier
@@ -378,6 +421,10 @@ static bool orbitCanon = false;
 static const bool canonPairs = getenv("U1F_CANONPAIRS") != nullptr;
 // U1F_CANONPAIRS=o: only jobs of orbit >= o (default 1; 4.16 jobs below ~50 cut under 1% of pairs).
 static const int pairsFrom = getenv("U1F_CANONPAIRS") && atoi(getenv("U1F_CANONPAIRS")) > 0 ? atoi(getenv("U1F_CANONPAIRS")) : 1;
+// U1F_CANONPAIRS="o1 o2": only jobs of orbit o1 .. o2 (later 4.16 jobs are cheap: job 3000 takes
+// 130 s on 8 threads, less than its pair tests).
+static const int pairsTo = [] { int a = 0, b = 0; const char* e = getenv("U1F_CANONPAIRS");
+    return e && sscanf(e, "%d %d", &a, &b) == 2 ? b : INT_MAX; }();
 static std::atomic<uint64_t> pairTests{0}, pairCuts{0};
 // Diagnostic, env U1F_PAIRSTAT=s (with U1F_CANONFILTER, orbit jobs): per job, s random compatible
 // pairs of its kept candidates are tested with the U1F_CANONPAIRS rule; prints the share cut and
@@ -749,8 +796,8 @@ class Worker {
                 Match img{};
                 const Match& Z = *rows[z];
                 for (int v = 0; v < N; v++) img[sigma[v]] = sigma[Z[v]];
-                const auto it = candOrbit.find(img);
-                if (it != candOrbit.end() && it->second < curOrbit) return false;
+                const int ob = orbitOfMatch(img);
+                if (ob >= 0 && ob < curOrbit) return false;
             }
         }
         return true;
@@ -1047,8 +1094,8 @@ class Worker {
             const auto low = [&](const int8_t* s, const Match& Z) {
                 Match img{};
                 for (int v = 0; v < N; v++) img[s[v]] = s[Z[v]];
-                const auto it = candOrbit.find(img);
-                return it != candOrbit.end() && it->second < curOrbit;
+                const int ob = orbitOfMatch(img);
+                return ob >= 0 && ob < curOrbit;
             };
             uint64_t st = 0x9E3779B97F4A7C15ULL ^ (uint64_t)(curOrbit + 1) * 0xD1B54A32D192ED03ULL;
             const auto rnd = [&] { st ^= st << 13; st ^= st >> 7; st ^= st << 17; return st; };
@@ -1149,7 +1196,7 @@ class Worker {
         const bool powOnly = !useWalk && !checkPow;      // the power test needs no edge prefilter
         // U1F_CANONPAIRS: per candidate X the three relabellings (X, T) -> standard pair, T = R1,
         // R2, root; the pair test applies them to Y and walks (X, Y) once.
-        const bool pairCanon = orbitCanon && canonPairs && curOrbit >= pairsFrom;
+        const bool pairCanon = orbitCanon && canonPairs && curOrbit >= pairsFrom && curOrbit <= pairsTo;
         using Sig = std::array<int8_t, 96>;
         std::vector<std::vector<Sig>> sig(pairCanon ? local.size() : 0);
         const Match* third[3] = { &R1, &R2, root };
@@ -1162,8 +1209,8 @@ class Worker {
         const auto lowImage = [&](const int8_t* s, const Match& Z) {
             Match img{};
             for (int v = 0; v < N; v++) img[s[v]] = s[Z[v]];
-            const auto it = candOrbit.find(img);
-            return it != candOrbit.end() && it->second < curOrbit;
+            const int ob = orbitOfMatch(img);
+            return ob >= 0 && ob < curOrbit;
         };
         const auto pairOK = [&](const Match& X, const Sig& sx, const Match& Y, const Sig& sy) {
             for (int t = 0; t < 3; t++)
@@ -2115,6 +2162,7 @@ static int run(int argc, char** argv) {
                 candOrbit.reserve(candidates);
                 for (size_t p = 0; p < parts.size(); p++)
                     for (size_t i = 0; i < parts[p].size(); i++) candOrbit[parts[p][i]] = orbitOf[p][i];
+                buildOrbitTable();
                 printf("U1F_CANONFILTER (orbit jobs): redundant roots skipped, candidates filtered at 4 rows\n");
             }
             // Diagnostic, env U1F_ORBITSIZES=n: for the orbit jobs below n, the number of candidates in
