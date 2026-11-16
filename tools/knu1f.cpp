@@ -399,6 +399,31 @@ static void buildOrbitTable() {
             if (orbitTable[s][0] == 0) { orbitTable[s] = { a, b | (uint64_t)(e.second + 1) << 40 }; break; }
     }
 }
+// True when one of the n matchings is a candidate of an orbit below `limit`. The table slots of
+// all n are prefetched before any is probed, so the n cache misses overlap.
+static inline int orbitOfMatch(const Match& m);
+static inline bool orbitsBelow(const Match* ms, int n, int limit) {
+    if (orbitTable.empty()) {
+        for (int i = 0; i < n; i++) { const int ob = orbitOfMatch(ms[i]); if (ob >= 0 && ob < limit) return true; }
+        return false;
+    }
+    uint64_t a[16], b[16], s[16];
+    for (int i = 0; i < n; i++) {
+        packMatch(ms[i], a[i], b[i]);
+        s[i] = mixKey(a[i], b[i]) & orbitTableMask;
+        _mm_prefetch((const char*)&orbitTable[s[i]], _MM_HINT_T0);
+    }
+    for (int i = 0; i < n; i++)
+        for (uint64_t t = s[i];; t = (t + 1) & orbitTableMask) {
+            const auto& e = orbitTable[t];
+            if (e[0] == 0) break;
+            if (e[0] == a[i] && (e[1] & ((1ULL << 40) - 1)) == b[i]) {
+                if ((int)(e[1] >> 40) - 1 < limit) return true;
+                break;
+            }
+        }
+    return false;
+}
 // Orbit number of a candidate, -1 if m is not one.
 static inline int orbitOfMatch(const Match& m) {
     if (orbitTable.empty()) {
@@ -863,23 +888,41 @@ class Worker {
             for (int j = 0; j < nAct; j++) { lzSR[j] = top.act[L][j]; lzR[j] = ranges[j]; }
             lzGlobal = global;
             lzReady.assign((size_t)words * 64, 0);
+            makeSegs(top, cur, ranges, L, nAct, lzSeg);
             return;
         }
+        makeSegs(top, cur, ranges, L, nAct, segs);
         for (int i = 0; i < words * 64; i++) {
             if (global[i] < 0) continue;
-            const uint64_t* a = top.row(global[i]);
-            uint64_t* dst = &local.adj[(size_t)i * words];
-            for (int j = 0; j < nAct; j++) {
-                const Range& r = top.act[L][j];
-                int p = 64 * ranges[j].first;
-                for (int u = r.first; u < r.first + r.words; u++) {
-                    const uint64_t m = cur[u];
-                    if (!m) continue;
-                    const int k = popcnt64(m);
-                    putBits(dst, p, pext64(a[u], m), k);
-                    p += k;
-                }
+            buildRow(top.row(global[i]), &local.adj[(size_t)i * words], segs);
+        }
+    }
+
+    // The source words of a compaction with live bits, each with its mask, its bit count and its
+    // place in the destination row; the same for every row, so computed once (not per row).
+    struct Seg { int u, k, p; uint64_t m; };
+    std::vector<Seg> segs, lzSeg;
+    static void makeSegs(const Ctx& top, const uint64_t* cur, const std::array<Range, 32>& ranges, int L,
+                         int nAct, std::vector<Seg>& out) {
+        out.clear();
+        for (int j = 0; j < nAct; j++) {
+            const Range& r = top.act[L][j];
+            int p = 64 * ranges[j].first;
+            for (int u = r.first; u < r.first + r.words; u++) {
+                const uint64_t m = cur[u];
+                if (!m) continue;
+                const int k = popcnt64(m);
+                out.push_back({ u, k, p, m });
+                p += k;
             }
+        }
+    }
+    static inline void buildRow(const uint64_t* a, uint64_t* dst, const std::vector<Seg>& sg) {
+        for (const Seg& s : sg) {
+            const uint64_t v = pext64(a[s.u], s.m);
+            const int b = s.p & 63;
+            dst[s.p >> 6] |= v << b;
+            if (b + s.k > 64) dst[(s.p >> 6) + 1] |= v >> (64 - b);
         }
     }
 
@@ -894,17 +937,7 @@ class Worker {
         uint64_t* dst = &local.adj[(size_t)i * local.W];
         if (!lzReady[i]) {
             memset(dst, 0, (size_t)local.W * sizeof(uint64_t));
-            const uint64_t* a = lzSrc->row(lzGlobal[i]);
-            for (int j = 0; j < lzN; j++) {
-                int p = 64 * lzR[j].first;
-                for (int u = lzSR[j].first; u < lzSR[j].first + lzSR[j].words; u++) {
-                    const uint64_t m = lzCur[u];
-                    if (!m) continue;
-                    const int k = popcnt64(m);
-                    putBits(dst, p, pext64(a[u], m), k);
-                    p += k;
-                }
-            }
+            buildRow(lzSrc->row(lzGlobal[i]), dst, lzSeg);
             lzReady[i] = 1;
             nLazyRows++;
         }
@@ -1212,14 +1245,21 @@ class Worker {
             const int ob = orbitOfMatch(img);
             return ob >= 0 && ob < curOrbit;
         };
+        (void)lowImage;
+        // All 9 images of the pair first, then their table slots prefetched and probed, so the
+        // cache misses of the lookups overlap (orbitsBelow).
         const auto pairOK = [&](const Match& X, const Sig& sx, const Match& Y, const Sig& sy) {
-            for (int t = 0; t < 3; t++)
-                if (lowImage(&sx[32 * t], Y) || lowImage(&sy[32 * t], X)) return false;
+            Match img[9];
+            int n = 0;
+            const auto image = [&](const int8_t* s, const Match& Z) {
+                Match& m = img[n++];
+                for (int v = 0; v < N; v++) m[s[v]] = s[Z[v]];
+            };
+            for (int t = 0; t < 3; t++) { image(&sx[32 * t], Y); image(&sy[32 * t], X); }
             int8_t s[32];
             toStandardFast(X, Y, s);
-            for (int t = 0; t < 3; t++)
-                if (lowImage(s, *third[t])) return false;
-            return true;
+            for (int t = 0; t < 3; t++) image(s, *third[t]);
+            return !orbitsBelow(img, n, curOrbit);
         };
         // Rows of the earlier group of each pair, in chunks of 64 taken from a counter, so that
         // U1F_TEAM fills the matrix on all threads (each row is written by one thread only).
