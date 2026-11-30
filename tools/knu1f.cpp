@@ -450,7 +450,12 @@ static const int pairsFrom = getenv("U1F_CANONPAIRS") && atoi(getenv("U1F_CANONP
 // 130 s on 8 threads, less than its pair tests).
 static const int pairsTo = [] { int a = 0, b = 0; const char* e = getenv("U1F_CANONPAIRS");
     return e && sscanf(e, "%d %d", &a, &b) == 2 ? b : INT_MAX; }();
-static std::atomic<uint64_t> pairTests{0}, pairCuts{0};
+// env U1F_PAIRMINBR=b (with U1F_CANONPAIRS): use the pair rule in a job only when its smallest kept row
+// group (= its first-row branches) has at least b candidates. The rule costs ~100 s of matrix build per
+// 4.16 job and pays only on larger jobs (8 threads: 2,350 branches 171 -> 135 s, 10,350 est 479 -> 127 s,
+// 15,555 est 2,645 -> ~293 s; a job of a few hundred branches 40 -> 140 s). Default 0 = every job in range.
+static const int pairMinBr = getenv("U1F_PAIRMINBR") ? atoi(getenv("U1F_PAIRMINBR")) : 0;
+static std::atomic<uint64_t> pairTests{0}, pairCuts{0}, pairJobsOn{0}, pairJobsOff{0};
 // Diagnostic, env U1F_PAIRSTAT=s (with U1F_CANONFILTER, orbit jobs): per job, s random compatible
 // pairs of its kept candidates are tested with the U1F_CANONPAIRS rule; prints the share cut and
 // the time per test. No matrix, no search.
@@ -1229,7 +1234,11 @@ class Worker {
         const bool powOnly = !useWalk && !checkPow;      // the power test needs no edge prefilter
         // U1F_CANONPAIRS: per candidate X the three relabellings (X, T) -> standard pair, T = R1,
         // R2, root; the pair test applies them to Y and walks (X, Y) once.
-        const bool pairCanon = orbitCanon && canonPairs && curOrbit >= pairsFrom && curOrbit <= pairsTo;
+        size_t minGroup = SIZE_MAX;                       // the job's first-row branches (smallest kept group)
+        for (const auto& g : local) minGroup = std::min(minGroup, g.size());
+        const bool pairInRange = orbitCanon && canonPairs && curOrbit >= pairsFrom && curOrbit <= pairsTo;
+        const bool pairCanon = pairInRange && (pairMinBr <= 0 || minGroup >= (size_t)pairMinBr);
+        if (pairInRange) (pairCanon ? pairJobsOn : pairJobsOff).fetch_add(1);
         using Sig = std::array<int8_t, 96>;
         std::vector<std::vector<Sig>> sig(pairCanon ? local.size() : 0);
         const Match* third[3] = { &R1, &R2, root };
@@ -2405,8 +2414,9 @@ static int run(int argc, char** argv) {
             printf("U1F_CANONFILTER: %llu starters skipped, %llu candidates left out\n",
                 (unsigned long long)canonSkips.load(), (unsigned long long)canonDrops.load());
         if (orbitCanon && canonPairs)
-            printf("U1F_CANONPAIRS: %llu of %llu compatible pairs cut\n",
-                (unsigned long long)pairCuts.load(), (unsigned long long)pairTests.load());
+            printf("U1F_CANONPAIRS: %llu of %llu compatible pairs cut; jobs with the rule %llu, without (U1F_PAIRMINBR=%d) %llu\n",
+                (unsigned long long)pairCuts.load(), (unsigned long long)pairTests.load(),
+                (unsigned long long)pairJobsOn.load(), pairMinBr, (unsigned long long)pairJobsOff.load());
         if (smallKeep) {
             if (smallPart) fclose(smallPart);
             if (smallDone) fclose(smallDone);
