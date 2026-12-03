@@ -23,8 +23,9 @@ Both known classes (4.6.10 and 4.16) belong to the 1-quotient / square-starter f
 
 | jobs | where | settings | state | files |
 |---|---|---|---|---|
-| 0-3000 | Andrei PC, 26 thr | K=12, run26_fast2.bat, then run26_fast3.bat (pair rule 50-3000, PAIRMINBR=1500, exe md5 911b8840) | running; jobs 0-539 done, 0 U1F, last 10 jobs avg 921 s (2026-12-01); ETA about 2026-12-12 | share `remote_u1f_4.16_head`, logs K20U1F_4.16full_k12_head_2.log and _3.log |
-| 2900-3000 | laptop, 8 thr | K=12, pair rule, PAIRMINBR=1500 (exe 911b8840) | done 2026-12-01, 0 U1F; result files copied to Andrei's share (his run skips them) | test_2900_3100 |
+| 0-2000 | Andrei PC, 26 thr | K=12, run26_fast2.bat, then run26_fast3.bat (LAST=2000, pair rule 50-3000, PAIRMINBR=1500, exe md5 911b8840) | running; jobs 0-840 done, 0 U1F, ~425 s/job (2026-12-03) | share `remote_u1f_4.16_head`, logs K20U1F_4.16full_k12_head_2.log and _3.log |
+| 2000-2900 | laptop, 8 thr | K=11, pair rule, PAIRMINBR=1500 (exe 911b8840) | done 2026-12-03, 0 U1F (760 jobs searched, 38.1 h) | remote_u1f_4.16_head_2000 |
+| 2900-3000 | laptop, 8 thr | K=12, pair rule, PAIRMINBR=1500 (exe 911b8840) | done 2026-12-01, 0 U1F | test_2900_3100 |
 | 3000-4000 | laptop, 8 thr | 3000-3524 K=12; 3525-3999 K=10 + pair rule | done 2026-11-30, 0 U1F | remote_u1f_4.16_head_3000 |
 | 4000-4500 | laptop, 8 thr | K=11 | done 2026-11-26, 0 U1F | remote_u1f_4.16_head_4000 |
 | 4500-5000 | laptop, 8 thr | 4500-4724 K=12, 4725-4999 K=11 | done 2026-11-24, 0 U1F | remote_u1f_4.16_head_4500 |
