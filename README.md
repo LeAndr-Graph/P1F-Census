@@ -56,6 +56,10 @@ runs: [`runs/K26/`](runs/K26/)
 
 **Uniform 1-factorizations:** all uniform 1-factorizations of K18 are perfect: no non-Hamiltonian cycle type exists, [10.5281/zenodo.24074759](https://doi.org/10.5281/zenodo.24074759) (latest version).
 Program, run scripts and largest partial factorizations: [`runs/K18/K18U1F/`](runs/K18/K18U1F/).
+K20 has exactly **two** non-perfect uniform 1-factorizations, of types 4.6.10 and 4.16, both with
+|Aut| = 171 and both from 1-quotient starters (Dinitz, Dukes and Stinson, 2005); the other nine
+non-Hamiltonian types have none. Records: [`AllResults/K20_U1F_4.6.10.txt`](AllResults/K20_U1F_4.6.10.txt),
+[`AllResults/K20_U1F_4.16.txt`](AllResults/K20_U1F_4.16.txt) · status: [`runs/K20/K20U1F/STATUS.md`](runs/K20/K20U1F/STATUS.md).
 
 **Verification:** the same engine reproduces the known K14 classification (Dinitz and Garnick, 1996)
 and the K16 classes with |Aut| > 1 (Gill and Wanless, 2020):
