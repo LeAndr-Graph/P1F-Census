@@ -181,7 +181,11 @@ Neither is a P1F catalog and neither is counted among the eight above.
 | file | every two factors form | status |
 |---|---|---|
 | `K20_U1F_4.6.10.txt` | a 4-cycle, a 6-cycle and a 10-cycle | **complete**: the full search of type 4.6.10 (`knu1f 20 4.6.10`) finds exactly this class |
-| `K20_U1F_4.16.txt` | a 4-cycle and a 16-cycle | one class; whether it is the only one is **open** (the full search of 4.16 has not finished) |
+| `K20_U1F_4.16.txt` | a 4-cycle and a 16-cycle | **complete**: the full search of type 4.16 (`knu1f 20 4.16`, all 45,468 orbit jobs, finished 2026-12-05) finds exactly this class |
+
+All 11 non-Hamiltonian cycle types of K20 have now been searched in full; the other nine have no
+uniform factorization. So K20 has exactly two non-perfect uniform 1-factorizations up to
+isomorphism: these two. Run details are in `runs/K20/K20U1F/STATUS.md`.
 
 **Construction.** Both come from one known family: the 1-quotient starters of Dinitz, Dukes and
 Stinson, *Sequentially perfect and uniform one-factorizations of the complete graph*, Electron. J.
