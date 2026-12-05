@@ -71,7 +71,7 @@ and the K16 classes with |Aut| > 1 (Gill and Wanless, 2020):
 dedicated GPU and no cluster: one desktop PC bought in 2026 (Intel Core i9-14900K) and three older
 machines, two laptops and a desktop, of the speed of a laptop with an Intel Core i7-12700H. The K20
 |Aut| = 3 census ran mainly on the 2026 desktop; K22 to K26 and the K18 uniform search ran on the
-i7-12700H laptop. One K20 block was re-run once on a cloud machine as a check.
+i7-12700H laptop; the K20 uniform search ran on the 2026 desktop and that laptop. One K20 block was re-run once on a cloud machine as a check.
 
 ## Authors
 
